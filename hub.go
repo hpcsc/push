@@ -59,6 +59,8 @@ type Settings struct {
 	ReadLimit            int64
 	MessagesPerSecond    float64
 	MessageBurst         int
+	// MaxConnections is the most sockets that SocketHandler keeps open at the same time. 0 turns the limit off.
+	MaxConnections int
 	// DrainDelay is the wait between the failed health check and the first close, so that the load balancer stops new connections first.
 	DrainDelay  time.Duration
 	DrainPeriod time.Duration
@@ -78,6 +80,7 @@ func DefaultSettings() Settings {
 		ReadLimit:            4096,
 		MessagesPerSecond:    10,
 		MessageBurst:         20,
+		MaxConnections:       10_000,
 		DrainDelay:           5 * time.Second,
 		DrainPeriod:          10 * time.Second,
 	}
@@ -112,6 +115,10 @@ func (s Settings) check() error {
 		problems = append(problems, errors.New("RecentEvents must not be less than 0"))
 	}
 
+	if s.MaxConnections < 0 {
+		problems = append(problems, errors.New("MaxConnections must not be less than 0"))
+	}
+
 	if s.ReplayLimit >= s.SendQueueSize {
 		problems = append(problems, fmt.Errorf(
 			"the replay limit (%d) must be smaller than the send queue (%d): a replay goes into the send queue at once",
@@ -137,6 +144,7 @@ type Hub struct {
 
 	recent      *recentEvents
 	replaySlots chan struct{}
+	admitted    atomic.Int64
 
 	draining atomic.Bool
 
@@ -219,6 +227,14 @@ func (h *Hub) SocketHandler(store TicketStore, options SocketOptions) http.Handl
 			http.Error(w, "this instance is draining", http.StatusServiceUnavailable)
 			return
 		}
+
+		// the check comes before the redeem, so that a refused client can use its ticket on another instance
+		if !h.admit() {
+			h.metrics.connectionRefused()
+			http.Error(w, "this instance is full", http.StatusServiceUnavailable)
+			return
+		}
+		defer h.admitted.Add(-1)
 
 		query := r.URL.Query()
 
@@ -341,6 +357,18 @@ func (h *Hub) deliveries(events []Event) []delivery {
 	}
 
 	return result
+}
+
+func (h *Hub) admit() bool {
+	for {
+		admitted := h.admitted.Load()
+		if h.settings.MaxConnections > 0 && admitted >= int64(h.settings.MaxConnections) {
+			return false
+		}
+		if h.admitted.CompareAndSwap(admitted, admitted+1) {
+			return true
+		}
+	}
 }
 
 func (h *Hub) Len() int {

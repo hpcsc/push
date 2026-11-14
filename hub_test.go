@@ -282,7 +282,7 @@ func TestHub(t *testing.T) {
 
 	t.Run("socket handler", func(t *testing.T) {
 		t.Run("opens a connection for a valid ticket", func(t *testing.T) {
-			s := startSocketHandler(t, push.SocketOptions{})
+			s := startSocketHandler(t, testSettings(), push.SocketOptions{})
 
 			conn, _, err := s.dial(t, s.ticket(t), nil)
 
@@ -291,7 +291,7 @@ func TestHub(t *testing.T) {
 		})
 
 		t.Run("refuses a ticket the second time", func(t *testing.T) {
-			s := startSocketHandler(t, push.SocketOptions{})
+			s := startSocketHandler(t, testSettings(), push.SocketOptions{})
 			ticket := s.ticket(t)
 			_, _, err := s.dial(t, ticket, nil)
 			require.NoError(t, err)
@@ -303,7 +303,7 @@ func TestHub(t *testing.T) {
 		})
 
 		t.Run("refuses a handshake from a page on another site", func(t *testing.T) {
-			s := startSocketHandler(t, push.SocketOptions{})
+			s := startSocketHandler(t, testSettings(), push.SocketOptions{})
 
 			_, response, err := s.dial(t, s.ticket(t), http.Header{"Origin": {"http://other.example"}})
 
@@ -311,8 +311,38 @@ func TestHub(t *testing.T) {
 			require.Equal(t, http.StatusForbidden, response.StatusCode)
 		})
 
+		t.Run("refuses a socket with 503 when the instance is full", func(t *testing.T) {
+			settings := testSettings()
+			settings.MaxConnections = 1
+			s := startSocketHandler(t, settings, push.SocketOptions{})
+			_, _, err := s.dial(t, s.ticket(t), nil)
+			require.NoError(t, err)
+
+			_, response, err := s.dial(t, s.ticket(t), nil)
+
+			require.Error(t, err)
+			require.Equal(t, http.StatusServiceUnavailable, response.StatusCode)
+		})
+
+		t.Run("keeps the ticket of a refused client valid", func(t *testing.T) {
+			settings := testSettings()
+			settings.MaxConnections = 1
+			s := startSocketHandler(t, settings, push.SocketOptions{})
+			first, _, err := s.dial(t, s.ticket(t), nil)
+			require.NoError(t, err)
+			ticket := s.ticket(t)
+			_, refused, _ := s.dial(t, ticket, nil)
+			require.Equal(t, http.StatusServiceUnavailable, refused.StatusCode)
+			require.NoError(t, first.Close(websocket.StatusNormalClosure, "done"))
+
+			require.Eventually(t, func() bool {
+				conn, _, err := s.dial(t, ticket, nil)
+				return err == nil && readMessage(t, conn).Type == "welcome"
+			}, 2*time.Second, 20*time.Millisecond)
+		})
+
 		t.Run("accepts a handshake from a page on an allowed site", func(t *testing.T) {
-			s := startSocketHandler(t, push.SocketOptions{OriginPatterns: []string{"allowed.example"}})
+			s := startSocketHandler(t, testSettings(), push.SocketOptions{OriginPatterns: []string{"allowed.example"}})
 
 			conn, _, err := s.dial(t, s.ticket(t), http.Header{"Origin": {"http://allowed.example"}})
 
@@ -350,7 +380,7 @@ func TestHub(t *testing.T) {
 		})
 
 		t.Run("refuses a new socket", func(t *testing.T) {
-			s := startSocketHandler(t, push.SocketOptions{})
+			s := startSocketHandler(t, testSettings(), push.SocketOptions{})
 			s.hub.Drain(context.Background())
 
 			_, response, err := s.dial(t, s.ticket(t), nil)
@@ -620,10 +650,10 @@ type socketHarness struct {
 	url     string
 }
 
-func startSocketHandler(t *testing.T, options push.SocketOptions) *socketHarness {
+func startSocketHandler(t *testing.T, settings push.Settings, options push.SocketOptions) *socketHarness {
 	t.Helper()
 
-	hub := newTestHub(t, testSettings())
+	hub := newTestHub(t, settings)
 	tickets := push.NewMemoryTicketStore(time.Minute)
 	server := httptest.NewServer(hub.SocketHandler(tickets, options))
 	t.Cleanup(server.Close)
@@ -682,6 +712,7 @@ func testSettings() push.Settings {
 		ReadLimit:            4096,
 		MessagesPerSecond:    100,
 		MessageBurst:         100,
+		MaxConnections:       100,
 		DrainDelay:           10 * time.Millisecond,
 		DrainPeriod:          20 * time.Millisecond,
 	}

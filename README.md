@@ -178,6 +178,7 @@ Close codes:
 - Get a ticket from the ticket endpoint before each connect, and put it in the socket URL.
 - Send a `ping` every `heartbeat_ms`. When a ping has no `pong` by the next ping, drop the socket and reconnect. The browser cannot see protocol ping frames, so the ping must be a message.
 - Reconnect with exponential backoff and full jitter, with a maximum delay of about 30 s. Use the delays of the close code table.
+- Treat a handshake that fails as a close, for example a 503 from an instance that is full or that drains. Reconnect with backoff.
 - Reconnect at once on the `online` event, and when the tab becomes visible.
 - Load the snapshot of a topic, then subscribe with `after` set to the position of the snapshot.
 - Keep a cursor for each topic: the position of the last event. Ignore an event whose position is not after the cursor. Subscribe with the cursor after each reconnect.
@@ -201,6 +202,7 @@ Close codes:
 | `WriteTimeout` | 10 s | The longest time for one write to a socket |
 | `ReadLimit` | 4096 | The largest client message, in bytes |
 | `MessagesPerSecond`, `MessageBurst` | 10, 20 | The rate limit for client messages |
+| `MaxConnections` | 10,000 | The most sockets that `SocketHandler` keeps open at the same time. Above it, the handler answers 503 before it redeems the ticket. 0 turns the limit off |
 | `DrainDelay` | 5 s | The wait between the failed health check and the first close |
 | `DrainPeriod` | 10 s | The time over which a drain closes all connections |
 
@@ -211,6 +213,7 @@ Rules for the settings:
 | `ReplayLimit` must be smaller than `SendQueueSize` | A replay goes into the send queue at once. `NewHub` checks this rule |
 | `ReplayLimit` must be larger than the events of one topic during one snapshot load | Otherwise a client that loads a snapshot is behind again before it subscribes, and gets `resync` again and again |
 | `HeartbeatInterval` must be shorter than the shortest idle timeout on the path | A proxy closes a quiet connection. AWS ALB and nginx use 60 s by default |
+| `MaxConnections` times the memory of one connection must fit in the instance | A load test measured about 40 KB for each idle connection. Measure it with your own events |
 | `RecentEvents` times the size of an event must fit in the memory of the instance | Memory keeps the encoded events until newer events replace them |
 | `DrainDelay` must be longer than the time in which the load balancer sees a failed health check | Otherwise new connections arrive while the instance closes the old ones |
 
@@ -222,6 +225,7 @@ Rules for the settings:
 | --- | --- |
 | `connections_open` | Open connections now |
 | `connections_opened`, `reconnects` | All connections since the start, and the ones with `reconnect=1` |
+| `connections_refused` | Handshakes that `SocketHandler` refused because the instance was full |
 | `connections_closed` | Closes by cause, for example `server_4002`, `client_1001`, `write_failed` |
 | `messages_sent`, `messages_replaced` | Messages written to sockets, and messages that a newer message with the same key replaced |
 | `events_replayed`, `resyncs` | Events in replays, and `resync` answers |
