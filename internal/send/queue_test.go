@@ -1,18 +1,18 @@
-package push_test
+package send_test
 
 import (
 	"context"
 	"testing"
 	"time"
 
-	"github.com/hpcsc/push"
+	"github.com/hpcsc/push/internal/send"
 	"github.com/stretchr/testify/require"
 )
 
-func TestSendQueue(t *testing.T) {
+func TestQueue(t *testing.T) {
 	t.Run("push", func(t *testing.T) {
 		t.Run("moves the replacement for a waiting key to the end", func(t *testing.T) {
-			queue := push.NewSendQueue[string](10)
+			queue := send.NewQueue[string](10)
 			_, err := queue.Push("card-1", "first")
 			require.NoError(t, err)
 			_, err = queue.Push("card-2", "second")
@@ -26,7 +26,7 @@ func TestSendQueue(t *testing.T) {
 		})
 
 		t.Run("keeps every item that has an empty key", func(t *testing.T) {
-			queue := push.NewSendQueue[string](10)
+			queue := send.NewQueue[string](10)
 			_, err := queue.Push("", "pong")
 			require.NoError(t, err)
 
@@ -38,7 +38,7 @@ func TestSendQueue(t *testing.T) {
 		})
 
 		t.Run("rejects a new key when the queue is full", func(t *testing.T) {
-			queue := push.NewSendQueue[string](2)
+			queue := send.NewQueue[string](2)
 			_, err := queue.Push("card-1", "first")
 			require.NoError(t, err)
 			_, err = queue.Push("card-2", "second")
@@ -46,12 +46,12 @@ func TestSendQueue(t *testing.T) {
 
 			_, err = queue.Push("card-3", "third")
 
-			require.ErrorIs(t, err, push.ErrSendQueueFull)
+			require.ErrorIs(t, err, send.ErrQueueFull)
 			require.Equal(t, 2, queue.Len())
 		})
 
 		t.Run("accepts the replacement for a waiting key when the queue is full", func(t *testing.T) {
-			queue := push.NewSendQueue[string](2)
+			queue := send.NewQueue[string](2)
 			_, err := queue.Push("card-1", "first")
 			require.NoError(t, err)
 			_, err = queue.Push("card-2", "second")
@@ -67,7 +67,7 @@ func TestSendQueue(t *testing.T) {
 
 	t.Run("pop", func(t *testing.T) {
 		t.Run("waits until an item arrives", func(t *testing.T) {
-			queue := push.NewSendQueue[string](10)
+			queue := send.NewQueue[string](10)
 			go func() {
 				time.Sleep(20 * time.Millisecond)
 				_, _ = queue.Push("", "late")
@@ -82,7 +82,7 @@ func TestSendQueue(t *testing.T) {
 		})
 
 		t.Run("returns the context error when the context ends", func(t *testing.T) {
-			queue := push.NewSendQueue[string](10)
+			queue := send.NewQueue[string](10)
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
 
@@ -93,7 +93,7 @@ func TestSendQueue(t *testing.T) {
 	})
 }
 
-func popItems(t *testing.T, queue *push.SendQueue[string], count int) []string {
+func popItems(t *testing.T, queue *send.Queue[string], count int) []string {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)

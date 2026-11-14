@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/hpcsc/push/internal/send"
 	"golang.org/x/time/rate"
 )
 
@@ -32,7 +33,7 @@ type connection struct {
 	maxAge time.Duration
 
 	authExpiresAt time.Time
-	queue         *SendQueue[frame]
+	queue         *send.Queue[frame]
 	limiter       *rate.Limiter
 
 	lastSeen atomic.Int64
@@ -56,7 +57,7 @@ func newConnection(ctx context.Context, hub *Hub, ws *websocket.Conn, client Cli
 		client:        client,
 		authExpiresAt: authExpiresAt,
 		maxAge:        settings.MaxAge - rand.N(settings.MaxAge/5+1),
-		queue:         NewSendQueue[frame](settings.SendQueueSize),
+		queue:         send.NewQueue[frame](settings.SendQueueSize),
 		limiter:       rate.NewLimiter(rate.Limit(settings.MessagesPerSecond), settings.MessageBurst),
 		ctx:           ctx,
 		cancel:        cancel,

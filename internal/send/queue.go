@@ -1,4 +1,4 @@
-package push
+package send
 
 import (
 	"container/list"
@@ -7,14 +7,14 @@ import (
 	"sync"
 )
 
-var ErrSendQueueFull = errors.New("send queue is full")
+var ErrQueueFull = errors.New("the queue is full")
 
 type queued[T any] struct {
 	key  string
 	item T
 }
 
-type SendQueue[T any] struct {
+type Queue[T any] struct {
 	limit int
 	ready chan struct{}
 
@@ -23,8 +23,8 @@ type SendQueue[T any] struct {
 	byKey map[string]*list.Element
 }
 
-func NewSendQueue[T any](limit int) *SendQueue[T] {
-	return &SendQueue[T]{
+func NewQueue[T any](limit int) *Queue[T] {
+	return &Queue[T]{
 		limit: limit,
 		ready: make(chan struct{}, 1),
 		order: list.New(),
@@ -33,7 +33,7 @@ func NewSendQueue[T any](limit int) *SendQueue[T] {
 }
 
 // Push replaces the waiting item that has the same key. An empty key replaces nothing.
-func (q *SendQueue[T]) Push(key string, item T) (replaced bool, err error) {
+func (q *Queue[T]) Push(key string, item T) (replaced bool, err error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
@@ -45,7 +45,7 @@ func (q *SendQueue[T]) Push(key string, item T) (replaced bool, err error) {
 	}
 
 	if q.order.Len() >= q.limit {
-		return replaced, ErrSendQueueFull
+		return replaced, ErrQueueFull
 	}
 
 	element := q.order.PushBack(queued[T]{key: key, item: item})
@@ -61,7 +61,7 @@ func (q *SendQueue[T]) Push(key string, item T) (replaced bool, err error) {
 	return replaced, nil
 }
 
-func (q *SendQueue[T]) Pop(ctx context.Context) (T, error) {
+func (q *Queue[T]) Pop(ctx context.Context) (T, error) {
 	for {
 		if item, ok := q.takeFirst(); ok {
 			return item, nil
@@ -76,14 +76,14 @@ func (q *SendQueue[T]) Pop(ctx context.Context) (T, error) {
 	}
 }
 
-func (q *SendQueue[T]) Len() int {
+func (q *Queue[T]) Len() int {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
 	return q.order.Len()
 }
 
-func (q *SendQueue[T]) takeFirst() (T, bool) {
+func (q *Queue[T]) takeFirst() (T, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
