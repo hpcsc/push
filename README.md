@@ -16,12 +16,13 @@ A project gives the module the history of its updates, its access rules and its 
 | `github.com/hpcsc/push` | The push server, its settings, and the interfaces that a project implements |
 | `github.com/hpcsc/push/ticket` | One-time tickets for the WebSocket handshake: `ticket.Store`, the ticket endpoint, and the `Redeemer` for the socket handler |
 | `github.com/hpcsc/push/ticket/store` | `store.NewMemory`, a `ticket.Store` for tests and for one instance |
+| `@hpcsc/push` in [`browser/`](browser/README.md) | The browser client in TypeScript, with a React hook |
 
 ## How the Module Fits Into a Service
 
 ```mermaid
 flowchart TB
-    browser["Browser client<br/>follows the protocol"]
+    browser["Browser client<br/>@hpcsc/push"]
     lb["Load balancer"]
     subgraph instance["Each instance of your service"]
         subgraph library["push module"]
@@ -183,6 +184,8 @@ Close codes:
 | `4003` | No message from the client for two heartbeat intervals | Reconnect with backoff |
 
 ## What a Browser Client Must Do
+
+The npm package `@hpcsc/push` in [`browser/`](browser/README.md) does all of this. A client that you write yourself must do the same:
 
 - Get a ticket from the ticket endpoint before each connect, and put it in the socket URL.
 - Send a `ping` every `heartbeat_ms`. When a ping has no `pong` by the next ping, drop the socket and reconnect. The browser cannot see protocol ping frames, so the ping must be a message.
