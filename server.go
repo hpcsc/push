@@ -75,7 +75,6 @@ func (s *Server) SocketHandler(authenticate AuthenticateFunc) http.Handler {
 			return
 		}
 
-		// the check comes before authenticate, so that a refused client keeps a one-time credential, such as a ticket, for another instance
 		if !s.admit() {
 			s.metrics.connectionRefused()
 			http.Error(w, "this instance is full", http.StatusServiceUnavailable)
@@ -84,19 +83,26 @@ func (s *Server) SocketHandler(authenticate AuthenticateFunc) http.Handler {
 		defer s.admitted.Add(-1)
 
 		auth, err := authenticate(r)
-		if errors.Is(err, ErrUnauthenticated) {
-			http.Error(w, "sign in first", http.StatusUnauthorized)
-			return
-		}
-		if err != nil {
+		unauthenticated := errors.Is(err, ErrUnauthenticated)
+		if err != nil && !unauthenticated {
 			s.logger.Error("authenticate socket request", "error", err)
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
 		}
 
 		// Accept refuses a request whose Origin is not the host or one of the patterns, so another site cannot open a socket for the user
-		ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{OriginPatterns: s.settings.OriginPatterns})
+		ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+			OriginPatterns: s.settings.OriginPatterns,
+			Subprotocols:   []string{Protocol},
+		})
 		if err != nil {
+			return
+		}
+
+		// a page cannot read the status of a refused handshake, so the refusal is a close code
+		if unauthenticated {
+			s.metrics.connectionUnauthenticated()
+			_ = ws.Close(CloseUnauthenticated, "sign in first")
 			return
 		}
 

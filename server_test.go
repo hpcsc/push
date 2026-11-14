@@ -2,6 +2,7 @@ package push_test
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,8 +18,6 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/hpcsc/push"
-	"github.com/hpcsc/push/ticket"
-	"github.com/hpcsc/push/ticket/store"
 	"github.com/stretchr/testify/require"
 )
 
@@ -269,31 +268,32 @@ func TestServer(t *testing.T) {
 	})
 
 	t.Run("socket handler", func(t *testing.T) {
-		t.Run("opens a connection for a valid ticket", func(t *testing.T) {
+		t.Run("opens a connection for a valid token with the push protocol", func(t *testing.T) {
 			s := startSocketHandler(t, testSettings())
 
-			conn, _, err := s.dial(t, s.ticket(t), nil)
+			conn, _, err := s.dial(t, "alice-token", nil)
 
 			require.NoError(t, err)
+			require.Equal(t, push.Protocol, conn.Subprotocol())
 			require.Equal(t, "welcome", readMessage(t, conn).Type)
 		})
 
-		t.Run("refuses a ticket the second time", func(t *testing.T) {
+		t.Run("closes with 4004 when authenticate refuses the token", func(t *testing.T) {
 			s := startSocketHandler(t, testSettings())
-			issued := s.ticket(t)
-			_, _, err := s.dial(t, issued, nil)
+			conn, _, err := s.dial(t, "stolen-token", nil)
 			require.NoError(t, err)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
 
-			_, response, err := s.dial(t, issued, nil)
+			_, _, err = conn.Read(ctx)
 
-			require.Error(t, err)
-			require.Equal(t, http.StatusUnauthorized, response.StatusCode)
+			require.Equal(t, push.CloseUnauthenticated, websocket.CloseStatus(err))
 		})
 
 		t.Run("refuses a handshake from a page on another site", func(t *testing.T) {
 			s := startSocketHandler(t, testSettings())
 
-			_, response, err := s.dial(t, s.ticket(t), http.Header{"Origin": {"http://other.example"}})
+			_, response, err := s.dial(t, "alice-token", http.Header{"Origin": {"http://other.example"}})
 
 			require.Error(t, err)
 			require.Equal(t, http.StatusForbidden, response.StatusCode)
@@ -303,30 +303,13 @@ func TestServer(t *testing.T) {
 			settings := testSettings()
 			settings.MaxConnections = 1
 			s := startSocketHandler(t, settings)
-			_, _, err := s.dial(t, s.ticket(t), nil)
+			_, _, err := s.dial(t, "alice-token", nil)
 			require.NoError(t, err)
 
-			_, response, err := s.dial(t, s.ticket(t), nil)
+			_, response, err := s.dial(t, "alice-token", nil)
 
 			require.Error(t, err)
 			require.Equal(t, http.StatusServiceUnavailable, response.StatusCode)
-		})
-
-		t.Run("keeps the ticket of a refused client valid", func(t *testing.T) {
-			settings := testSettings()
-			settings.MaxConnections = 1
-			s := startSocketHandler(t, settings)
-			first, _, err := s.dial(t, s.ticket(t), nil)
-			require.NoError(t, err)
-			issued := s.ticket(t)
-			_, refused, _ := s.dial(t, issued, nil)
-			require.Equal(t, http.StatusServiceUnavailable, refused.StatusCode)
-			require.NoError(t, first.Close(websocket.StatusNormalClosure, "done"))
-
-			require.Eventually(t, func() bool {
-				conn, _, err := s.dial(t, issued, nil)
-				return err == nil && readMessage(t, conn).Type == "welcome"
-			}, 2*time.Second, 20*time.Millisecond)
 		})
 
 		t.Run("accepts a handshake from a page on an allowed site", func(t *testing.T) {
@@ -334,7 +317,7 @@ func TestServer(t *testing.T) {
 			settings.OriginPatterns = []string{"allowed.example"}
 			s := startSocketHandler(t, settings)
 
-			conn, _, err := s.dial(t, s.ticket(t), http.Header{"Origin": {"http://allowed.example"}})
+			conn, _, err := s.dial(t, "alice-token", http.Header{"Origin": {"http://allowed.example"}})
 
 			require.NoError(t, err)
 			require.Equal(t, "welcome", readMessage(t, conn).Type)
@@ -388,7 +371,7 @@ func TestServer(t *testing.T) {
 			s := startSocketHandler(t, testSettings())
 			s.server.Drain(context.Background())
 
-			_, response, err := s.dial(t, s.ticket(t), nil)
+			_, response, err := s.dial(t, "alice-token", nil)
 
 			require.Error(t, err)
 			require.Equal(t, http.StatusServiceUnavailable, response.StatusCode)
@@ -662,37 +645,35 @@ func (h *serverHarness) readUntilClose(t *testing.T, conn *websocket.Conn) webso
 }
 
 type socketHarness struct {
-	server  *push.Server
-	tickets ticket.Store
-	url     string
+	server *push.Server
+	url    string
 }
 
+// startSocketHandler accepts the bearer token alice-token for alice, and refuses every other token.
 func startSocketHandler(t *testing.T, settings push.Settings) *socketHarness {
 	t.Helper()
 
 	server := newTestServer(t, settings)
-	tickets := store.NewMemory(time.Minute)
-	httpServer := httptest.NewServer(server.SocketHandler(ticket.Redeemer(tickets)))
+	httpServer := httptest.NewServer(server.SocketHandler(push.Bearer(func(_ context.Context, token string) (push.Auth, error) {
+		if token != "alice-token" {
+			return push.Auth{}, push.ErrUnauthenticated
+		}
+		return alice(), nil
+	})))
 	t.Cleanup(httpServer.Close)
 
-	return &socketHarness{server: server, tickets: tickets, url: "ws" + strings.TrimPrefix(httpServer.URL, "http")}
+	return &socketHarness{server: server, url: "ws" + strings.TrimPrefix(httpServer.URL, "http")}
 }
 
-func (s *socketHarness) ticket(t *testing.T) string {
-	t.Helper()
-
-	issued, err := s.tickets.Issue(context.Background(), push.Auth{User: "alice"})
-	require.NoError(t, err)
-	return issued
-}
-
-func (s *socketHarness) dial(t *testing.T, issued string, header http.Header) (*websocket.Conn, *http.Response, error) {
+// dial offers the push protocol and the token, as the browser client does.
+func (s *socketHarness) dial(t *testing.T, token string, header http.Header) (*websocket.Conn, *http.Response, error) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	conn, response, err := websocket.Dial(ctx, s.url+"?ticket="+issued, &websocket.DialOptions{HTTPHeader: header})
+	protocols := []string{push.Protocol, "bearer." + base64.RawURLEncoding.EncodeToString([]byte(token))}
+	conn, response, err := websocket.Dial(ctx, s.url, &websocket.DialOptions{HTTPHeader: header, Subprotocols: protocols})
 	if conn != nil {
 		t.Cleanup(func() { _ = conn.CloseNow() })
 	}

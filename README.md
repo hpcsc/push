@@ -108,8 +108,23 @@ httpServer.Shutdown(ctx)
 
 - `tickets` is a `ticket.Store`, for example `store.NewPostgres` (see [Tickets in Postgres](#tickets-in-postgres)), or `store.NewMemory(30 * time.Second)` in a test.
 - `authenticate` is a `push.AuthenticateFunc`: a `func(*http.Request) (push.Auth, error)`. It returns the user of the request and the end of their auth, for example the expiry of the session. For a request without valid credentials, it returns `push.ErrUnauthenticated`, and the handler answers 401. Another error gives 500.
-- `SocketHandler` also takes a `push.AuthenticateFunc`. A project with its own handshake, for example a cookie on the same site, gives its own function and needs no tickets.
+- `SocketHandler` also takes a `push.AuthenticateFunc`. [Authentication](#authentication) shows the two functions that the module makes, for a session cookie and for a bearer token. With them, a project needs no tickets.
 - `http.Server.Shutdown` does not wait for WebSockets, so call `Drain` first.
+
+## Authentication
+
+`SocketHandler` takes a `push.AuthenticateFunc`. The module makes one for each of two kinds of client:
+
+| Client | Function | What the client sends with the handshake |
+| --- | --- | --- |
+| Pages that your server renders, on the same site as the socket | `push.Cookie("session", verifySession)` | The session cookie |
+| A single-page app, or another client of an API | `push.Bearer(verifyToken)` | The protocols `push.v1` and `bearer.<the token in base64url>`, or an `Authorization` header from a client that is not a browser |
+
+- `verifySession` and `verifyToken` are `push.VerifyFunc`s. Each returns the user and the end of their auth, for example the expiry of the session or the `exp` of a JWT. For a credential that it refuses, it returns `push.ErrUnauthenticated`.
+- A browser cannot set the `Authorization` header on a WebSocket handshake. So the browser client offers the token as a protocol, and the server selects `push.v1`. The server does not send the token back.
+- For a refused credential, the server opens the socket and closes it at once with `4004`. A page cannot read the status of a refused handshake, so a `401` looks like a network failure to the client.
+- With the cookie, `SocketHandler` accepts only a page on the host of the request or on `Settings.OriginPatterns`. So a page on another site cannot open a socket with the cookie of the user.
+- For another kind of handshake, write your own `push.AuthenticateFunc`.
 
 ## Tickets in Postgres
 
@@ -185,7 +200,7 @@ From the server:
 | `{"type":"resync","topic":"account-123"}` | The server cannot replay the gap. Load a snapshot and subscribe again |
 | `{"type":"error","topic":"account-123","code":"forbidden"}` | Codes: `forbidden`, `missing_after`, `replay_failed`, `bad_message`, `unknown_type` |
 
-The socket URL takes these query parameters: `ticket` for `ticket.Redeemer`, `reconnect=1` on a reconnect, for the metrics, and `slow=1` when `Settings.SlowWriteDelay` allows slow mode.
+The socket URL takes these query parameters: `ticket` for `ticket.Redeemer`, `reconnect=1` on a reconnect, for the metrics, and `slow=1` when `Settings.SlowWriteDelay` allows slow mode. The server selects the protocol `push.v1` when the client offers it.
 
 Close codes:
 
@@ -199,6 +214,7 @@ Close codes:
 | `4001` | The auth expired | Get a new ticket and reconnect at once. Stop when the ticket request returns 401 |
 | `4002` | The send queue is full | Reconnect with backoff |
 | `4003` | No message from the client for two heartbeat intervals | Reconnect with backoff |
+| `4004` | `authenticate` refused the credentials of the handshake | Stop as signed out. Connect again only after the user signs in again |
 
 ## What a Browser Client Must Do
 
@@ -257,6 +273,7 @@ Rules for the settings:
 | `connections_open` | Open connections now |
 | `connections_opened`, `reconnects` | All connections since the start, and the ones with `reconnect=1` |
 | `connections_refused` | Handshakes that `SocketHandler` refused because the instance was full |
+| `connections_unauthenticated` | Sockets that `SocketHandler` closed with `4004`, because `authenticate` refused the credentials |
 | `connections_closed` | Closes by cause, for example `server_4002`, `client_1001`, `write_failed` |
 | `messages_sent`, `messages_replaced` | Messages written to sockets, and messages that a newer message with the same key replaced |
 | `updates_replayed`, `resyncs` | Updates in replays, and `resync` answers |

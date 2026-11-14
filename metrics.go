@@ -9,6 +9,7 @@ type metrics struct {
 	all               *expvar.Map
 	opened            *expvar.Int
 	refused           *expvar.Int
+	unauthenticated   *expvar.Int
 	reconnects        *expvar.Int
 	closed            *expvar.Map
 	sent              *expvar.Int
@@ -25,6 +26,7 @@ func newMetrics() *metrics {
 		all:               new(expvar.Map).Init(),
 		opened:            new(expvar.Int),
 		refused:           new(expvar.Int),
+		unauthenticated:   new(expvar.Int),
 		reconnects:        new(expvar.Int),
 		closed:            new(expvar.Map).Init(),
 		sent:              new(expvar.Int),
@@ -38,6 +40,7 @@ func newMetrics() *metrics {
 
 	m.all.Set("connections_opened", m.opened)
 	m.all.Set("connections_refused", m.refused)
+	m.all.Set("connections_unauthenticated", m.unauthenticated)
 	m.all.Set("reconnects", m.reconnects)
 	m.all.Set("connections_closed", m.closed)
 	m.all.Set("messages_sent", m.sent)
@@ -68,6 +71,10 @@ func (m *metrics) connectionOpened(reconnect bool) {
 
 func (m *metrics) connectionRefused() {
 	m.refused.Add(1)
+}
+
+func (m *metrics) connectionUnauthenticated() {
+	m.unauthenticated.Add(1)
 }
 
 func (m *metrics) connectionClosed(cause string) {
