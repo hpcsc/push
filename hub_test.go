@@ -1,0 +1,402 @@
+package push_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/hpcsc/push"
+	"github.com/stretchr/testify/require"
+)
+
+func TestHub(t *testing.T) {
+	t.Run("subscribe", func(t *testing.T) {
+		t.Run("replays the events after the cursor and then sends live events", func(t *testing.T) {
+			history := memoryHistory{events: []push.Event{
+				cardEvent("board:red", 1), cardEvent("board:red", 2), cardEvent("board:red", 3),
+			}}
+			h := startHub(t, history, testSettings(), alice())
+			conn := h.dial(t)
+
+			h.send(t, conn, `{"type":"subscribe","topic":"board:red","after":"0001"}`)
+
+			subscribed := h.read(t, conn)
+			require.Equal(t, "subscribed", subscribed.Type)
+			require.Equal(t, 2, *subscribed.Replayed)
+			require.Equal(t, position(2), h.read(t, conn).Position)
+			require.Equal(t, position(3), h.read(t, conn).Position)
+
+			h.hub.Publish(cardEvent("board:red", 4))
+			require.Equal(t, position(4), h.read(t, conn).Position)
+		})
+
+		t.Run("refuses a topic that the user cannot read", func(t *testing.T) {
+			h := startHub(t, memoryHistory{}, testSettings(), alice())
+			conn := h.dial(t)
+
+			h.send(t, conn, `{"type":"subscribe","topic":"board:green","after":"0000"}`)
+
+			refused := h.read(t, conn)
+			require.Equal(t, "error", refused.Type)
+			require.Equal(t, "board:green", refused.Topic)
+			require.Equal(t, "forbidden", refused.Code)
+		})
+
+		t.Run("asks for a resync when the history cannot replay the gap", func(t *testing.T) {
+			h := startHub(t, memoryHistory{unavailable: true}, testSettings(), alice())
+			conn := h.dial(t)
+
+			h.send(t, conn, `{"type":"subscribe","topic":"board:red","after":"0005"}`)
+
+			resync := h.read(t, conn)
+			require.Equal(t, "resync", resync.Type)
+			require.Equal(t, "board:red", resync.Topic)
+		})
+
+		t.Run("refuses a subscription without a cursor", func(t *testing.T) {
+			h := startHub(t, memoryHistory{}, testSettings(), alice())
+			conn := h.dial(t)
+
+			h.send(t, conn, `{"type":"subscribe","topic":"board:red"}`)
+
+			refused := h.read(t, conn)
+			require.Equal(t, "error", refused.Type)
+			require.Equal(t, "missing_after", refused.Code)
+		})
+	})
+
+	t.Run("publish", func(t *testing.T) {
+		t.Run("skips an event that the replay sent before", func(t *testing.T) {
+			history := memoryHistory{events: []push.Event{cardEvent("board:red", 1), cardEvent("board:red", 2)}}
+			h := startHub(t, history, testSettings(), alice())
+			conn := h.dial(t)
+			h.subscribe(t, conn, "board:red", position(0))
+			require.Equal(t, position(1), h.read(t, conn).Position)
+			require.Equal(t, position(2), h.read(t, conn).Position)
+
+			h.hub.Publish(cardEvent("board:red", 2))
+			h.hub.Publish(cardEvent("board:red", 3))
+
+			require.Equal(t, position(3), h.read(t, conn).Position)
+		})
+
+		t.Run("sends no event of a topic without a subscription", func(t *testing.T) {
+			h := startHub(t, memoryHistory{}, testSettings(), alice())
+			conn := h.dial(t)
+			h.subscribe(t, conn, "board:red", position(0))
+
+			h.hub.Publish(cardEvent("board:blue", 1))
+			h.hub.Publish(cardEvent("board:red", 2))
+
+			received := h.read(t, conn)
+			require.Equal(t, "board:red", received.Topic)
+			require.Equal(t, position(2), received.Position)
+		})
+	})
+
+	t.Run("heartbeat", func(t *testing.T) {
+		t.Run("answers a ping with a pong that has the same id", func(t *testing.T) {
+			h := startHub(t, memoryHistory{}, testSettings(), alice())
+			conn := h.dial(t)
+
+			h.send(t, conn, `{"type":"ping","id":7}`)
+
+			pong := h.read(t, conn)
+			require.Equal(t, "pong", pong.Type)
+			require.Equal(t, int64(7), pong.ID)
+		})
+
+		t.Run("closes a silent connection with 4003", func(t *testing.T) {
+			settings := testSettings()
+			settings.HeartbeatInterval = 50 * time.Millisecond
+			h := startHub(t, memoryHistory{}, settings, alice())
+			conn := h.dial(t)
+
+			require.Equal(t, push.CloseHeartbeatMissed, h.readUntilClose(t, conn))
+		})
+	})
+
+	t.Run("limits", func(t *testing.T) {
+		t.Run("closes with 1008 when the client sends more messages than the burst", func(t *testing.T) {
+			settings := testSettings()
+			settings.MessagesPerSecond = 1
+			settings.MessageBurst = 2
+			h := startHub(t, memoryHistory{}, settings, alice())
+			conn := h.dial(t)
+
+			for id := range 3 {
+				h.send(t, conn, `{"type":"ping","id":`+strconv.Itoa(id+1)+`}`)
+			}
+
+			require.Equal(t, websocket.StatusPolicyViolation, h.readUntilClose(t, conn))
+		})
+
+		t.Run("closes with 1009 when a message is larger than the read limit", func(t *testing.T) {
+			settings := testSettings()
+			settings.ReadLimit = 64
+			h := startHub(t, memoryHistory{}, settings, alice())
+			conn := h.dial(t)
+
+			h.send(t, conn, `{"type":"ping","id":1,"padding":"`+strings.Repeat("x", 100)+`"}`)
+
+			require.Equal(t, websocket.StatusMessageTooBig, h.readUntilClose(t, conn))
+		})
+	})
+
+	t.Run("expiry", func(t *testing.T) {
+		t.Run("closes with 4001 when the auth expires", func(t *testing.T) {
+			client := alice()
+			client.Auth.ExpiresAt = time.Now().Add(100 * time.Millisecond)
+			h := startHub(t, memoryHistory{}, testSettings(), client)
+			conn := h.dial(t)
+
+			require.Equal(t, push.CloseAuthExpired, h.readUntilClose(t, conn))
+		})
+
+		t.Run("closes with 4001 when the auth lifetime of the hub ends before the auth", func(t *testing.T) {
+			settings := testSettings()
+			settings.AuthTTL = 100 * time.Millisecond
+			h := startHub(t, memoryHistory{}, settings, alice())
+			conn := h.dial(t)
+
+			require.Equal(t, push.CloseAuthExpired, h.readUntilClose(t, conn))
+		})
+
+		t.Run("closes with 4000 when the connection reaches the maximum age", func(t *testing.T) {
+			settings := testSettings()
+			settings.MaxAge = 100 * time.Millisecond
+			h := startHub(t, memoryHistory{}, settings, alice())
+			conn := h.dial(t)
+
+			require.Equal(t, push.CloseTooOld, h.readUntilClose(t, conn))
+		})
+	})
+
+	t.Run("backpressure", func(t *testing.T) {
+		t.Run("closes with 4002 when the send queue is full", func(t *testing.T) {
+			settings := testSettings()
+			settings.SendQueueSize = 2
+			settings.ReplayLimit = 1
+			client := alice()
+			client.WriteDelay = 100 * time.Millisecond
+			h := startHub(t, memoryHistory{}, settings, client)
+			conn := h.dial(t)
+			h.subscribe(t, conn, "board:red", position(0))
+
+			for n := range 5 {
+				h.hub.Publish(cardEvent("board:red", n+1))
+			}
+
+			require.Equal(t, push.CloseSendQueueFull, h.readUntilClose(t, conn))
+		})
+
+		t.Run("replaces a waiting event of a card with the newer event of that card", func(t *testing.T) {
+			client := alice()
+			client.WriteDelay = 100 * time.Millisecond
+			h := startHub(t, memoryHistory{}, testSettings(), client)
+			conn := h.dial(t)
+			h.subscribe(t, conn, "board:red", position(0))
+
+			for n := range 5 {
+				h.hub.Publish(push.Event{Topic: "board:red", Key: "card-1", Position: position(n + 1), Data: json.RawMessage(`{}`)})
+			}
+
+			var positions []string
+			for !slices.Contains(positions, position(5)) {
+				positions = append(positions, h.read(t, conn).Position)
+			}
+			require.Less(t, len(positions), 5)
+		})
+	})
+
+	t.Run("settings", func(t *testing.T) {
+		t.Run("refuses a replay limit that is not smaller than the send queue", func(t *testing.T) {
+			settings := testSettings()
+			settings.SendQueueSize = 64
+			settings.ReplayLimit = 64
+
+			_, err := push.NewHub(memoryHistory{}, topicAccess{}, settings, slog.New(slog.DiscardHandler))
+
+			require.ErrorContains(t, err, "the replay limit (64) must be smaller than the send queue (64)")
+		})
+
+		t.Run("refuses a heartbeat interval of 0", func(t *testing.T) {
+			settings := testSettings()
+			settings.HeartbeatInterval = 0
+
+			_, err := push.NewHub(memoryHistory{}, topicAccess{}, settings, slog.New(slog.DiscardHandler))
+
+			require.ErrorContains(t, err, "HeartbeatInterval must be more than 0")
+		})
+
+		t.Run("accepts the default settings", func(t *testing.T) {
+			_, err := push.NewHub(memoryHistory{}, topicAccess{}, push.DefaultSettings(), slog.New(slog.DiscardHandler))
+
+			require.NoError(t, err)
+		})
+	})
+
+}
+
+type memoryHistory struct {
+	events      []push.Event
+	unavailable bool
+}
+
+func (m memoryHistory) EventsAfter(_ context.Context, topic string, after string, limit int) ([]push.Event, error) {
+	if m.unavailable {
+		return nil, push.ErrReplayUnavailable
+	}
+
+	var found []push.Event
+	for _, e := range m.events {
+		if e.Topic == topic && e.Position > after {
+			found = append(found, e)
+		}
+	}
+
+	if len(found) > limit {
+		return nil, push.ErrReplayUnavailable
+	}
+
+	return found, nil
+}
+
+type topicAccess map[string][]string
+
+func (a topicAccess) CanSubscribe(user, topic string) bool {
+	return slices.Contains(a[user], topic)
+}
+
+type received struct {
+	Type     string `json:"type"`
+	ID       int64  `json:"id"`
+	Topic    string `json:"topic"`
+	Position string `json:"position"`
+	Replayed *int   `json:"replayed"`
+	Code     string `json:"code"`
+}
+
+type hubHarness struct {
+	hub *push.Hub
+	url string
+}
+
+func startHub(t *testing.T, history push.History, settings push.Settings, client push.Client) *hubHarness {
+	t.Helper()
+
+	access := topicAccess{"alice": {"board:red", "board:blue"}}
+	hub, err := push.NewHub(history, access, settings, slog.New(slog.DiscardHandler))
+	require.NoError(t, err)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		hub.Serve(r.Context(), ws, client)
+	}))
+	t.Cleanup(server.Close)
+
+	return &hubHarness{hub: hub, url: "ws" + strings.TrimPrefix(server.URL, "http")}
+}
+
+func (h *hubHarness) dial(t *testing.T) *websocket.Conn {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	conn, _, err := websocket.Dial(ctx, h.url, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.CloseNow() })
+
+	require.Equal(t, "welcome", h.read(t, conn).Type)
+	return conn
+}
+
+func (h *hubHarness) subscribe(t *testing.T, conn *websocket.Conn, topic string, after string) {
+	t.Helper()
+
+	h.send(t, conn, `{"type":"subscribe","topic":"`+topic+`","after":"`+after+`"}`)
+	require.Equal(t, "subscribed", h.read(t, conn).Type)
+}
+
+func (h *hubHarness) send(t *testing.T, conn *websocket.Conn, message string) {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	require.NoError(t, conn.Write(ctx, websocket.MessageText, []byte(message)))
+}
+
+func (h *hubHarness) read(t *testing.T, conn *websocket.Conn) received {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	_, data, err := conn.Read(ctx)
+	require.NoError(t, err)
+
+	var message received
+	require.NoError(t, json.Unmarshal(data, &message))
+	return message
+}
+
+func (h *hubHarness) readUntilClose(t *testing.T, conn *websocket.Conn) websocket.StatusCode {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	for {
+		if _, _, err := conn.Read(ctx); err != nil {
+			require.NoError(t, ctx.Err(), "the server did not close the connection")
+			return websocket.CloseStatus(err)
+		}
+	}
+}
+
+func testSettings() push.Settings {
+	return push.Settings{
+		Instance:          "test",
+		HeartbeatInterval: time.Minute,
+		AuthTTL:           time.Hour,
+		MaxAge:            time.Hour,
+		SendQueueSize:     64,
+		ReplayLimit:       50,
+		WriteTimeout:      time.Second,
+		ReadLimit:         4096,
+		MessagesPerSecond: 100,
+		MessageBurst:      100,
+	}
+}
+
+func alice() push.Client {
+	return push.Client{Auth: push.Auth{User: "alice", ExpiresAt: time.Now().Add(time.Hour)}}
+}
+
+func cardEvent(topic string, n int) push.Event {
+	return push.Event{
+		Topic:    topic,
+		Key:      strconv.Itoa(n),
+		Position: position(n),
+		Data:     json.RawMessage(`{}`),
+	}
+}
+
+// position pads the number, so that positions sort as text in the order of the numbers.
+func position(n int) string {
+	return fmt.Sprintf("%04d", n)
+}
