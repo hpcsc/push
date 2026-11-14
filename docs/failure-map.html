@@ -1,0 +1,971 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Push Failure Map</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<style>
+/* Layout: a failure picker on top, the browser and server diagram with the detail panel beside it on wide screens, then the close-code reference. */
+:root {
+  --bg: #f3f5f8;
+  --surface: #ffffff;
+  --ink: #142029;
+  --muted: #566573;
+  --line: #d2d9e0;
+  --grid: #e6eaee;
+  --accent: #1f4fd1;
+  --fail: #c13a1e;
+  --detect: #9c5f0c;
+  --recover: #17744b;
+  --lane-browser: #1f4fd1;
+  --lane-lb: #627386;
+  --lane-server: #0b6f64;
+  --lane-app: #95520f;
+  --panel-fill: #f8f9fb;
+  --lib-fill: #dfe8ff; --lib-stroke: #1f4fd1;
+  --yours-fill: #fdf1d6; --yours-stroke: #95520f;
+  --font-display: "IBM Plex Sans Condensed", "Arial Narrow", system-ui, sans-serif;
+  --font-body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0d1318; --surface: #141c23; --ink: #e2e8ee; --muted: #93a1ae; --line: #293540; --grid: #1a232b;
+    --accent: #84a2ff; --fail: #ff7c60; --detect: #e3aa4c; --recover: #4cc28c;
+    --lane-browser: #84a2ff; --lane-lb: #95a5b7; --lane-server: #42bfb1; --lane-app: #e0a55e;
+    --panel-fill: #10171d;
+    --lib-fill: #1b2846; --lib-stroke: #84a2ff;
+    --yours-fill: #33240f; --yours-stroke: #e0a55e;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0d1318; --surface: #141c23; --ink: #e2e8ee; --muted: #93a1ae; --line: #293540; --grid: #1a232b;
+  --accent: #84a2ff; --fail: #ff7c60; --detect: #e3aa4c; --recover: #4cc28c;
+  --lane-browser: #84a2ff; --lane-lb: #95a5b7; --lane-server: #42bfb1; --lane-app: #e0a55e;
+  --panel-fill: #10171d;
+  --lib-fill: #1b2846; --lib-stroke: #84a2ff;
+  --yours-fill: #33240f; --yours-stroke: #e0a55e;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body { margin: 0; }
+body { background: var(--bg); color: var(--ink); font-family: var(--font-body); font-size: 15px; line-height: 1.55; }
+.page {
+  max-width: 1500px; margin: 0 auto; display: grid; gap: 28px;
+  padding-block: 32px 64px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+}
+h1, h2, h3 { font-family: var(--font-display); font-weight: 600; margin: 0; text-wrap: balance; letter-spacing: -0.005em; }
+h1 { font-size: clamp(28px, 4vw, 38px); line-height: 1.1; }
+h2 { font-size: 22px; line-height: 1.2; }
+h3 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); font-weight: 600; }
+p { margin: 0; }
+code, .mono { font-family: var(--font-mono); font-size: 0.88em; }
+p code, li code { background: color-mix(in srgb, var(--accent) 9%, transparent); padding: 0.05em 0.35em; border-radius: 4px; }
+button { font: inherit; color: inherit; cursor: pointer; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+header.intro { display: grid; gap: 12px; }
+header.intro p { max-width: 72ch; color: var(--muted); }
+.legend { display: flex; flex-wrap: wrap; gap: 8px 20px; font-size: 13px; color: var(--muted); }
+.legend span { display: inline-flex; align-items: center; gap: 7px; }
+.swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+
+/* failure picker */
+.picker { display: grid; gap: 10px; }
+.picker-row { display: grid; grid-template-columns: 170px minmax(0, 1fr); gap: 12px; align-items: baseline; }
+.picker-row h3 { padding-top: 6px; }
+.pills { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.pill {
+  border: 1px solid var(--line); background: var(--surface); border-radius: 999px;
+  padding: 5px 12px; font-size: 13.5px; line-height: 1.3;
+}
+.pill:hover { border-color: var(--fail); }
+.pill[aria-pressed="true"] { background: var(--fail); border-color: var(--fail); color: var(--surface); }
+.picker-tools { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; font-size: 13px; color: var(--muted); }
+.link-button { background: none; border: none; padding: 0; color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
+
+/* map and detail */
+.stage { display: grid; grid-template-columns: minmax(0, 1fr); gap: 24px; align-items: start; }
+@media (min-width: 1340px) { .stage { grid-template-columns: minmax(0, 1fr) 380px; } }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }
+.map { padding: 18px 16px 10px; display: grid; gap: 10px; min-width: 0; }
+.map-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; align-items: baseline; }
+.map-head p { color: var(--muted); font-size: 13px; }
+.map-scroll { overflow-x: auto; }
+.diagram svg { display: block; width: 100%; min-width: 960px; height: auto; }
+.ix-panel rect { fill: var(--panel-fill); stroke: var(--line); }
+.ix-panel.lane rect { fill: none; stroke: var(--muted); stroke-dasharray: 4 5; }
+.ix-panel .pt { fill: var(--ink); font: 600 15px var(--font-display); }
+.ix-panel .ps { fill: var(--muted); font: 11px var(--font-mono); }
+.ix-box rect { stroke-width: 1.4; }
+.ix-box.lib rect { fill: var(--lib-fill); stroke: var(--lib-stroke); }
+.ix-box.yours rect { fill: var(--yours-fill); stroke: var(--yours-stroke); }
+.ix-box .t { fill: var(--ink); font: 600 13px var(--font-body); }
+.ix-box .l { fill: var(--muted); font: 11px var(--font-mono); }
+.ix-arrow .line { stroke: var(--muted); }
+.ix-arrow .head { fill: var(--muted); }
+.ix-arrow .bg { fill: var(--surface); }
+.ix-arrow .lbl { fill: var(--ink); font: 10.5px var(--font-mono); }
+.ix-arrow.inner .lbl { fill: var(--muted); }
+.ix-arrow.is-point { cursor: pointer; }
+.ix-arrow.is-point:hover .line { stroke: var(--accent); stroke-width: 2.4; }
+.ix-arrow.is-point:hover .head { fill: var(--accent); }
+.ix-arrow:focus { outline: none; }
+.ix-arrow:focus-visible .bg { stroke: var(--accent); stroke-width: 1.5; }
+.ix-arrow.is-hit .line { stroke: var(--fail); stroke-width: 2.6; }
+.ix-arrow.is-hit .head { fill: var(--fail); }
+.ix-arrow.is-hit .lbl { fill: var(--fail); font-weight: 500; }
+.ix-box.is-hit rect { stroke: var(--fail); stroke-width: 2.4; }
+.ix-arrow.is-active .line { stroke: var(--accent); stroke-width: 3; }
+.ix-arrow.is-active .head { fill: var(--accent); }
+.ix-arrow.is-active .lbl { fill: var(--accent); font-weight: 600; }
+.is-dim { opacity: 0.25; }
+@media (prefers-reduced-motion: no-preference) {
+  .ix-arrow, .ix-box { transition: opacity 160ms ease; }
+}
+
+.detail { padding: 20px; display: grid; gap: 18px; min-width: 0; }
+@media (min-width: 1340px) { .detail { position: sticky; top: calc(env(safe-area-inset-top, 0px) + 16px); } }
+.eyebrow { font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); font-weight: 600; }
+.detail .lede { color: var(--muted); }
+.section { display: grid; gap: 8px; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip {
+  display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--line); background: var(--bg);
+  border-radius: 6px; padding: 3px 9px; font-size: 13px;
+}
+button.chip:hover { border-color: var(--accent); }
+.chip .n { font-family: var(--font-mono); font-size: 11.5px; color: var(--muted); }
+.timeline { list-style: none; margin: 0; padding: 0; display: grid; gap: 0; }
+.stage-item { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 12px; padding: 10px 0; border-top: 1px solid var(--grid); }
+.stage-item:first-child { border-top: none; padding-top: 2px; }
+.kind { font-size: 11.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.07em; padding-top: 2px; }
+.kind-break { color: var(--fail); }
+.kind-detect { color: var(--detect); }
+.kind-handle { color: var(--accent); }
+.kind-recover { color: var(--recover); }
+.stage-body { display: grid; gap: 4px; min-width: 0; }
+.actor { font-size: 12px; font-weight: 600; }
+.actor-browser { color: var(--lane-browser); }
+.actor-lb { color: var(--lane-lb); }
+.actor-server { color: var(--lane-server); }
+.actor-app { color: var(--lane-app); }
+.actor-network { color: var(--muted); }
+.settings { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+.settings td { padding: 5px 8px 5px 0; border-top: 1px solid var(--grid); vertical-align: top; }
+.settings td:first-child { font-family: var(--font-mono); font-size: 12.5px; white-space: nowrap; }
+.settings td:nth-child(2) { font-variant-numeric: tabular-nums; white-space: nowrap; font-weight: 600; }
+.files { display: flex; flex-wrap: wrap; gap: 6px; }
+.file { font-family: var(--font-mono); font-size: 12px; color: var(--muted); border: 1px dashed var(--line); border-radius: 5px; padding: 2px 7px; }
+pre.wire {
+  margin: 0; padding: 12px 14px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+  font-family: var(--font-mono); font-size: 12.5px; line-height: 1.6; overflow-x: auto; white-space: pre;
+}
+ul.points { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
+
+/* close codes */
+.codes { padding: 20px; display: grid; gap: 12px; }
+.codes p { color: var(--muted); max-width: 72ch; }
+.table-scroll { overflow-x: auto; }
+table.code-table { width: 100%; min-width: 640px; border-collapse: collapse; font-size: 14px; }
+.code-table th { text-align: left; font-size: 12px; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted); font-weight: 600; padding: 8px 12px 8px 0; border-bottom: 1px solid var(--line); }
+.code-table td { padding: 9px 12px 9px 0; border-bottom: 1px solid var(--grid); vertical-align: top; }
+.code-table td:first-child { font-family: var(--font-mono); font-weight: 500; font-variant-numeric: tabular-nums; }
+.code-table tr.is-related td { background: color-mix(in srgb, var(--fail) 8%, transparent); }
+
+@media (max-width: 560px) {
+  .picker-row { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  .picker-row h3 { padding-top: 0; }
+  .stage-item { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+}
+</style>
+</head>
+<body>
+
+<div class="page">
+  <header class="intro">
+    <h1>Push Failure Map</h1>
+    <p>Where the browser client <code>@hpcsc/push</code> and the server <code>github.com/hpcsc/push</code> talk to each other, what can break at each point, and what each side does about it. Pick a failure to mark its arrows in red, or click a numbered arrow.</p>
+    <div class="legend" aria-label="Colors of the diagram">
+      <span><i class="swatch" style="background: var(--lib-stroke)"></i>From the module: the browser client and the push server</span>
+      <span><i class="swatch" style="background: var(--yours-stroke)"></i>Your code</span>
+      <span><i class="swatch" style="background: var(--fail)"></i>The path of the selected failure</span>
+    </div>
+  </header>
+
+  <section class="picker" aria-label="Failures">
+    <div id="picker-groups"></div>
+    <div class="picker-tools">
+      <button type="button" class="link-button" id="clear-failure">Show every interaction point</button>
+      <span>Settings show their defaults from <code>push.DefaultSettings()</code>.</span>
+    </div>
+  </section>
+
+  <div class="stage">
+    <section class="card map" aria-label="Browser and server">
+      <div class="map-head">
+        <h2>Browser and server</h2>
+        <p>Each numbered arrow is one interaction. Click an arrow.</p>
+      </div>
+      <div class="map-scroll">
+        <div class="diagram" id="diagram" role="group" aria-label="The browser client and the push server, with their interactions"></div>
+      </div>
+    </section>
+    <aside class="card detail" id="detail" aria-live="polite"></aside>
+  </div>
+
+  <section class="card codes" aria-labelledby="codes-title">
+    <h2 id="codes-title">Close codes</h2>
+    <p>The server closes a socket with a code that tells the client what to do next. Rows of the selected failure are marked.</p>
+    <div class="table-scroll">
+      <table class="code-table">
+        <thead><tr><th>Code</th><th>Sent by</th><th>Meaning</th><th>What the client does</th><th>Failure</th></tr></thead>
+        <tbody id="code-rows"></tbody>
+      </table>
+    </div>
+  </section>
+</div>
+
+<script>
+// <shared> docs/generate.mjs reads everything up to </shared>, to write failures.md and interactions.svg.
+
+// The diagram: the browser on the left, then the load balancer, the push server, and your service. Coordinates are in the viewBox.
+const DIAGRAM = {
+  width: 1140,
+  height: 730,
+  panels: [
+    { id: 'browser', x: 16, y: 40, w: 290, h: 675, title: 'Browser', sub: '@hpcsc/push' },
+    { id: 'lb', x: 351, y: 40, w: 60, h: 675, title: 'Load', sub: 'balancer', lane: true },
+    { id: 'server', x: 456, y: 40, w: 380, h: 675, title: 'Push server', sub: 'github.com/hpcsc/push' },
+    { id: 'yours', x: 866, y: 40, w: 258, h: 675, title: 'Your service', sub: 'the code of your project' },
+  ],
+  boxes: [
+    { id: 'b-ticket', kind: 'lib', x: 36, y: 80, w: 250, h: 44, title: 'Ticket function', lines: ['ticketEndpoint, or your own'] },
+    { id: 'b-conn', kind: 'lib', x: 36, y: 160, w: 250, h: 360, title: 'createConnection', lines: ['a cursor for each topic', 'the heartbeat', 'a wait by the close code'] },
+    { id: 'b-page', kind: 'yours', x: 36, y: 650, w: 250, h: 50, title: 'Your page', lines: ['load, reset, apply'] },
+    { id: 's-ticket', kind: 'lib', x: 476, y: 80, w: 170, h: 44, title: 'ticket.Handler', lines: [] },
+    { id: 's-socket', kind: 'lib', x: 476, y: 160, w: 170, h: 58, title: 'SocketHandler', lines: ['drain and limit,', 'ticket and Origin'] },
+    { id: 's-conn', kind: 'lib', x: 476, y: 222, w: 170, h: 298, title: 'Connection', lines: ['read loop and limits', 'write loop, send queue', 'heartbeat, auth expiry,', 'maximum age'] },
+    { id: 's-sub', kind: 'lib', x: 666, y: 296, w: 130, h: 84, title: 'Subscription', lines: ['a cursor, and the', 'live updates that', 'wait for a replay'] },
+    { id: 's-recent', kind: 'lib', x: 666, y: 424, w: 130, h: 52, title: 'Recent updates', lines: ['and the fan-out'] },
+    { id: 's-health', kind: 'lib', x: 476, y: 560, w: 170, h: 44, title: 'HealthHandler', lines: ['and Drain'] },
+    { id: 'y-auth', kind: 'yours', x: 886, y: 82, w: 218, h: 28, title: 'authenticate', lines: [] },
+    { id: 'y-store', kind: 'yours', x: 886, y: 130, w: 218, h: 44, title: 'Ticket store', lines: ['push_tickets'] },
+    { id: 'y-access', kind: 'yours', x: 886, y: 296, w: 218, h: 34, title: 'Access', lines: [] },
+    { id: 'y-history', kind: 'yours', x: 886, y: 350, w: 218, h: 36, title: 'History', lines: [] },
+    { id: 'y-source', kind: 'yours', x: 886, y: 430, w: 218, h: 36, title: 'Source', lines: [] },
+    { id: 'y-snapshot', kind: 'yours', x: 886, y: 662, w: 218, h: 36, title: 'Snapshot endpoint', lines: [] },
+  ],
+  // step: the interaction point that the arrow shows. An arrow with no step is a call inside one side.
+  arrows: [
+    { id: 'a1', step: 1, from: 'b-ticket', to: 's-ticket', points: [[286, 102], [476, 102]], label: '1 · POST /api/push/tickets', at: [381, 95] },
+    { id: 'a2', step: 2, from: 'b-conn', to: 's-socket', points: [[286, 182], [476, 182]], label: '2 · GET /api/ws?ticket=…', at: [381, 175] },
+    { id: 'a3', step: 3, from: 's-conn', to: 'b-conn', points: [[476, 244], [286, 244]], label: '3 · welcome', at: [381, 237] },
+    { id: 'a12', step: 12, from: 's-conn', to: 'b-conn', points: [[476, 284], [286, 284]], label: '12 · close frame + code', at: [381, 277] },
+    { id: 'a5', step: 5, from: 'b-conn', to: 's-conn', points: [[286, 330], [476, 330]], label: '5 · subscribe after cursor', at: [381, 323] },
+    { id: 'a7', step: 7, from: 's-conn', to: 'b-conn', points: [[476, 378], [286, 378]], label: '7 · subscribed + replay', at: [381, 371] },
+    { id: 'a9', step: 9, from: 's-conn', to: 'b-conn', points: [[476, 404], [286, 404]], label: '9 · live updates', at: [381, 397] },
+    { id: 'a10a', step: 10, from: 'b-conn', to: 's-conn', points: [[286, 438], [476, 438]], label: '10 · ping', at: [381, 431] },
+    { id: 'a10b', step: 10, from: 's-conn', to: 'b-conn', points: [[476, 462], [286, 462]], label: '10 · pong', at: [381, 455] },
+    { id: 'a11', step: 11, from: 'lb', to: 's-health', points: [[358, 582], [476, 582]], label: '11 · health check', at: [417, 575] },
+    { id: 'a4', step: 4, from: 'b-page', to: 'y-snapshot', points: [[286, 680], [886, 680]], label: '4 · GET snapshot', at: [586, 673] },
+    { id: 'i-recent', step: 6, from: 's-sub', to: 's-recent', both: true, points: [[731, 380], [731, 424]], label: '6 · replay', at: [738, 406], anchor: 'start' },
+    { id: 'i-history', step: 6, from: 's-sub', to: 'y-history', points: [[796, 368], [886, 368]], label: '6 · History', at: [841, 361] },
+    { id: 'i-publish', step: 8, from: 'y-source', to: 's-recent', points: [[886, 448], [796, 448]], label: '8 · Publish', at: [841, 441] },
+    { id: 'i-auth', from: 's-ticket', to: 'y-auth', points: [[646, 96], [886, 96]], label: 'who is the user', at: [766, 89] },
+    { id: 'i-issue', from: 's-ticket', to: 'y-store', points: [[646, 114], [846, 114], [846, 146], [886, 146]], label: 'Issue', at: [746, 107] },
+    { id: 'i-redeem', from: 's-socket', to: 'y-store', points: [[646, 182], [866, 182], [866, 162], [886, 162]], label: 'Redeem', at: [756, 175] },
+    { id: 'i-join', from: 's-conn', to: 's-sub', points: [[646, 316], [666, 316]] },
+    { id: 'i-queue', from: 's-sub', to: 's-conn', points: [[666, 360], [646, 360]] },
+    { id: 'i-access', from: 's-sub', to: 'y-access', points: [[796, 313], [886, 313]], label: 'CanSubscribe', at: [841, 306] },
+    { id: 'i-drain', from: 's-health', to: 's-conn', points: [[561, 560], [561, 520]], label: '1012 in batches', at: [567, 543], anchor: 'start' },
+    { id: 'i-retry', from: 'b-conn', to: 'b-ticket', points: [[56, 160], [56, 124]], label: 'wait, then a new ticket', at: [62, 146], anchor: 'start' },
+    { id: 'i-handlers', from: 'b-conn', to: 'b-page', points: [[161, 520], [161, 650]], label: 'load, reset, apply', at: [167, 588], anchor: 'start' },
+  ],
+};
+
+const ACTORS = {
+  browser: 'Browser client',
+  lb: 'Load balancer',
+  server: 'Push server',
+  app: 'Your code',
+  network: 'Network',
+};
+
+const STEPS = [
+  {
+    id: 1, from: 'browser', to: 'server', label: 'POST /api/push/tickets',
+    title: 'Get a one-time ticket',
+    wire: 'POST /api/push/tickets\nAuthorization: Bearer …\n← {"ticket": "C4Z3L7YLNU4FNGUVR6VBPH4KIP"}',
+    points: [
+      'A browser cannot set headers on the WebSocket handshake. So it first sends its session or token to the ticket endpoint, and gets a ticket.',
+      '`ticket.Handler` asks your authenticate function who the user is. The ticket store keeps the ticket for 30 s.',
+      'A `401` means that the user is signed out: the client stops and does not try again.',
+    ],
+    files: ['ticket/handler.go', 'ticket/store/postgres.go'],
+  },
+  {
+    id: 2, from: 'browser', to: 'server', label: 'GET /api/ws?ticket=…',
+    title: 'Open the WebSocket',
+    wire: 'GET /api/ws?ticket=C4Z3…&reconnect=1\nOrigin: https://app.example.com\n← 101 Switching Protocols',
+    points: [
+      'The socket handler checks, in this order: a drain (`503`), a full instance (`503`), the ticket (`401`), and the `Origin` header (`403`).',
+      'The full check comes before the ticket redeem, so a refused client keeps its ticket for another instance.',
+      '`reconnect=1` marks a reconnect in the metrics.',
+    ],
+    files: ['server.go · SocketHandler', 'ticket/redeemer.go'],
+  },
+  {
+    id: 3, from: 'server', to: 'browser', label: 'welcome',
+    title: 'Welcome',
+    wire: '{"type": "welcome", "instance": "a",\n "connection": "6JNGFZMV4S",\n "heartbeat_ms": 25000,\n "auth_expires_at": "2026-11-14T03:40:00Z"}',
+    points: [
+      'The first message of each connection. It gives the heartbeat interval and the end of the auth of this connection.',
+      'On welcome, the client subscribes each of its topics. A topic with no cursor loads its snapshot first.',
+      'After 10 s of a healthy connection, the client resets its backoff.',
+    ],
+    files: ['connection.go · run', 'browser/src/connection.ts · welcome'],
+  },
+  {
+    id: 4, from: 'browser', to: 'app', label: 'GET snapshot',
+    title: 'Load the snapshot',
+    wire: 'GET /api/accounts/account-123\n← {"balance": 120,\n   "position": "…0748.…1052"}',
+    points: [
+      'Your snapshot endpoint returns the state of the topic and the position of the last update in that state.',
+      'The client keeps that position as the cursor of the topic. It loads a snapshot after welcome for a topic with no cursor, and again after resync.',
+      'A failed load tries again in 2 s. A `403` marks the topic forbidden.',
+    ],
+    files: ['browser/src/connection.ts · sync'],
+  },
+  {
+    id: 5, from: 'browser', to: 'server', label: 'subscribe {topic, after}',
+    title: 'Subscribe to a topic',
+    wire: '{"type": "subscribe", "topic": "account-123",\n "after": "…0748.…1052"}',
+    points: [
+      '`Access.CanSubscribe` checks the topic. A refusal answers an error with the code `forbidden`.',
+      'The subscription joins the topic before the replay reads, and holds live updates until the replay is sent.',
+      '`after` is necessary. Without it, the server answers `missing_after`.',
+    ],
+    files: ['connection.go · subscribe', 'subscription.go'],
+  },
+  {
+    id: 6, from: 'server', to: 'app', label: 'recent updates → History',
+    title: 'Read the replay',
+    wire: 'recent updates in memory\n  → else History.UpdatesAfter(ctx,\n        "account-123", after, 200)',
+    points: [
+      'The server reads its recent updates first, so a short gap needs no database call.',
+      'Only a cursor before the recent updates reads `History`, with at most 8 calls at the same time on one instance.',
+      'A gap larger than `MaxReplayUpdates` answers `resync`.',
+    ],
+    files: ['server.go · replay', 'internal/recent/updates.go'],
+  },
+  {
+    id: 7, from: 'server', to: 'browser', label: 'subscribed + replay',
+    title: 'Subscribed, then the replay',
+    wire: '{"type": "subscribed", "topic": "account-123",\n "replayed": 3}\n{"type": "update", "position": "…1053", …}  × 3',
+    points: [
+      'The replayed updates come first, then the live updates that waited, then new live updates.',
+      'The subscription sends an update only when its position is after the last position it sent.',
+    ],
+    files: ['subscription.go · finishReplay'],
+  },
+  {
+    id: 8, from: 'app', to: 'server', label: 'Publish(update)',
+    title: 'Publish an update',
+    wire: 'source reads new events below the watermark\n  → server.Publish(push.Update{\n      Topic, Key, Position, Data})',
+    points: [
+      'Your source calls `Publish` for each new event, in position order, with no gap.',
+      '`Publish` encodes the update one time. Every connection on the topic gets the same bytes.',
+      'The recent updates get the update before the subscribers, so a subscription that joins between the two finds it in its replay.',
+    ],
+    files: ['server.go · Publish', 'your source'],
+  },
+  {
+    id: 9, from: 'server', to: 'browser', label: 'update',
+    title: 'Send a live update',
+    wire: '{"type": "update", "topic": "account-123",\n "position": "…0749.…0001",\n "data": {"type": "MoneyDeposited", "amount": 50}}',
+    points: [
+      'Each connection has a send queue and one write loop, so a slow socket blocks no other connection.',
+      'An update with a key replaces the waiting update with the same key. An update with no key never merges.',
+      'The client applies the update only when its position is after the cursor, then moves the cursor.',
+    ],
+    files: ['internal/send/queue.go', 'browser/src/connection.ts · update'],
+  },
+  {
+    id: 10, from: 'browser', to: 'server', both: true, label: 'ping ⇄ pong',
+    title: 'Heartbeat',
+    wire: '{"type": "ping", "id": 7}\n← {"type": "pong", "id": 7}',
+    points: [
+      'The browser cannot see protocol ping frames, so the ping is a message.',
+      'The client sends a ping each `heartbeat_ms`. No pong by the next ping: it drops the socket with `4900`.',
+      'The server closes a socket with no message for two intervals, with `4003`.',
+    ],
+    files: ['connection.go · watch', 'browser/src/connection.ts · beat'],
+  },
+  {
+    id: 11, from: 'lb', to: 'server', label: 'GET /healthz',
+    title: 'Health check',
+    wire: 'GET /healthz\n← 200 ok\n← 503 draining   (from the start of a drain)',
+    points: [
+      'The health check fails at the start of a drain, so the load balancer sends no new socket to this instance.',
+      '`DrainDelay` must be longer than the time in which the load balancer sees the failed check.',
+    ],
+    files: ['server.go · HealthHandler, Drain'],
+  },
+  {
+    id: 12, from: 'server', to: 'browser', label: 'close frame + code',
+    title: 'Close with a code',
+    wire: 'close frame  1012 server restart\nclose frame  4001 auth expired\n…',
+    points: [
+      'The server closes with a code that tells the client what to do next. The table at the bottom lists them.',
+      'The client waits by the code. After `4001`, it gets a new ticket at once. After `4000`, it waits up to 1 s, and after `1012`, up to 3 s.',
+      'After every other code, it waits with exponential backoff and full jitter, up to 30 s.',
+    ],
+    files: ['connection.go · close', 'browser/src/connection.ts · closed'],
+  }
+];
+
+const GROUPS = [
+  { id: 'health', title: 'Connection health' },
+  { id: 'delivery', title: 'Delivery' },
+  { id: 'load', title: 'Load and deploys' },
+  { id: 'auth', title: 'Auth and abuse' },
+];
+
+const FAILURES = [
+  {
+    id: 'half-open', group: 'health', short: 'Silent dead socket', steps: [10, 12],
+    marks: ['a10a', 'a10b', 'a12', 'i-retry'],
+    title: 'The network dies without a close frame',
+    lede: 'A half-open TCP connection gives no error on either side. Only a heartbeat finds it.',
+    timeline: [
+      ['break', 'network', 'A laptop sleeps, or a NAT drops its mapping. No close frame reaches either side, so both sockets look open.'],
+      ['detect', 'browser', 'The client sends a ping each `heartbeat_ms`. When a ping has no pong by the next ping, it drops the socket with `4900`.'],
+      ['detect', 'server', 'The server closes a socket with no message for two intervals, with `4003`, and frees its send queue.'],
+      ['recover', 'browser', 'The client reconnects with backoff and subscribes with its cursor. The server replays what the client missed.'],
+    ],
+    settings: [['HeartbeatInterval', '25 s', 'Must be shorter than the idle timeout of every proxy on the path']],
+    codes: [4003, 4900],
+    files: ['connection.go · watch', 'browser/src/connection.ts · beat'],
+  },
+  {
+    id: 'request-fails', group: 'health', short: 'Ticket or snapshot fails', steps: [4, 1],
+    marks: ['a1', 'i-auth', 'i-handlers', 'a4'],
+    title: 'The ticket or the snapshot request fails',
+    lede: 'Both are HTTP requests outside the socket, so the client handles their failures itself.',
+    timeline: [
+      ['break', 'network', 'The ticket endpoint or the snapshot endpoint answers an error, or the network is down.'],
+      ['handle', 'browser', 'A failed ticket request tries again with exponential backoff. A failed snapshot load tries again in 2 s.'],
+      ['handle', 'browser', 'A ticket answer of `401` stops the client as signed out. A snapshot answer of `403` marks the topic forbidden.'],
+      ['recover', 'browser', 'After the user signs in again, the app calls `start`, and the client connects.'],
+    ],
+    settings: [],
+    codes: [],
+    files: ['browser/src/ticket.ts', 'browser/src/connection.ts · connect, sync'],
+  },
+  {
+    id: 'missed', group: 'delivery', short: 'Missed updates', steps: [5, 6, 7],
+    marks: ['a12', 'i-retry', 'a5', 'i-join', 'i-recent', 'i-history', 'a7'],
+    title: 'A client misses updates while it reconnects',
+    lede: 'With a cursor for each topic, a reconnect replays only the gap.',
+    timeline: [
+      ['break', 'network', 'The socket closes. Updates keep coming on the topic while the client reconnects.'],
+      ['handle', 'browser', 'The client keeps a cursor for each topic: the position of the last update that it applied. It subscribes with `after` set to the cursor.'],
+      ['handle', 'server', 'The server replays the updates after the cursor from its recent updates, or else from `History`.'],
+      ['recover', 'browser', 'When the gap is larger than `MaxReplayUpdates`, the server answers `resync`, and the client loads a new snapshot.'],
+    ],
+    settings: [
+      ['MaxReplayUpdates', '200', 'The largest replay. Must be smaller than SendQueueSize'],
+      ['MaxRecentUpdates', '10,000', 'The published updates that the server keeps for replays'],
+    ],
+    codes: [],
+    files: ['server.go · replay', 'internal/recent/updates.go', 'browser/src/connection.ts · resync'],
+  },
+  {
+    id: 'snapshot-gap', group: 'delivery', short: 'Snapshot gap', steps: [4, 5, 7],
+    marks: ['i-handlers', 'a4', 'a5', 'i-join', 'i-recent', 'i-publish', 'a7', 'a9'],
+    title: 'An update lands between the snapshot and the subscription',
+    lede: 'The snapshot and the subscription are two requests, so updates can fall between them.',
+    timeline: [
+      ['break', 'app', 'An update commits after the snapshot read, but before the subscription exists.'],
+      ['handle', 'server', 'The subscription joins the topic first, then reads the replay. An update that commits after the read arrives as a live update.'],
+      ['handle', 'server', 'Live updates wait in the subscription until the replay is sent, so the client gets them in position order.'],
+      ['recover', 'browser', 'The snapshot position makes the replay start exactly after the state that the client has.'],
+    ],
+    settings: [],
+    codes: [],
+    files: ['connection.go · subscribe', 'subscription.go'],
+  },
+  {
+    id: 'duplicates', group: 'delivery', short: 'Duplicates', steps: [7, 9],
+    marks: ['i-recent', 'a7', 'a9'],
+    title: 'An update arrives twice',
+    lede: 'The replay and the live stream can overlap. Both sides compare positions.',
+    timeline: [
+      ['break', 'server', 'An update can arrive in the replay and again as a live update.'],
+      ['handle', 'server', 'The subscription sends only updates after the last position that it sent.'],
+      ['handle', 'browser', 'The client ignores an update at or before its cursor, and counts it as a duplicate.'],
+      ['recover', 'browser', 'Each update applies one time, in position order.'],
+    ],
+    settings: [],
+    codes: [],
+    files: ['subscription.go · sendNewer', 'browser/src/connection.ts · update'],
+  },
+  {
+    id: 'slow-client', group: 'delivery', short: 'Slow client', steps: [9],
+    marks: ['i-queue', 'a9', 'a12'],
+    title: 'A client reads slowly',
+    lede: 'Without a limit, the messages for a slow client grow in the memory of the server.',
+    timeline: [
+      ['break', 'browser', 'A phone on a slow network reads slower than the server writes.'],
+      ['handle', 'server', 'Each connection has a send queue of `SendQueueSize` messages. A new update with a key replaces the waiting update with the same key, and goes to the end.'],
+      ['handle', 'server', 'An update with no key never merges. A full queue closes the socket with `4002`. A write that takes longer than `WriteTimeout` ends the socket.'],
+      ['recover', 'browser', 'The client reconnects with backoff, then replays or loads a new snapshot.'],
+    ],
+    settings: [
+      ['SendQueueSize', '256', 'The messages that can wait for one connection'],
+      ['WriteTimeout', '10 s', 'The longest time for one write to a socket'],
+    ],
+    codes: [4002],
+    files: ['internal/send/queue.go', 'connection.go · sendFrame'],
+  },
+  {
+    id: 'late-commit', group: 'delivery', short: 'Late commit', steps: [8],
+    marks: ['i-publish'],
+    title: 'The source skips an update that commits late',
+    lede: 'The server trusts the order of the source, so the source must not pass a position too early.',
+    timeline: [
+      ['break', 'app', 'Two transactions take positions 10 and 11, and 11 commits first. A source that reads 11 never sees 10.'],
+      ['handle', 'app', 'The source reads only the events of finished transactions: the events below `pg_snapshot_xmin(pg_current_snapshot())`. Event 11 waits until transaction 10 ends.'],
+      ['handle', 'app', 'The source calls `Publish` in position order, with no gap.'],
+      ['recover', 'server', 'Every subscriber gets every update, in order.'],
+    ],
+    settings: [],
+    codes: [],
+    files: ['your source', 'README · Updates'],
+  },
+  {
+    id: 'deploy', group: 'load', short: 'Deploy', steps: [11, 12],
+    marks: ['a11', 'i-drain', 'a12', 'i-retry'],
+    title: 'A deploy closes every socket of an instance',
+    lede: 'A drain moves the clients to other instances in batches, not all in the same second.',
+    timeline: [
+      ['break', 'server', 'A deploy stops an instance that has thousands of open sockets.'],
+      ['handle', 'server', 'On SIGTERM, `Drain` fails the health check at once, so the load balancer stops sending new sockets.'],
+      ['handle', 'server', 'After `DrainDelay`, it closes the sockets in 10 batches over `DrainPeriod`, with `1012`.'],
+      ['recover', 'browser', 'Each client waits a random time of up to 3 s, connects to another instance, and replays from the recent updates there.'],
+    ],
+    settings: [
+      ['DrainDelay', '5 s', 'Must be longer than the time in which the load balancer sees the failed check'],
+      ['DrainPeriod', '10 s', 'The time over which a drain closes all sockets'],
+    ],
+    codes: [1012],
+    files: ['server.go · Drain, HealthHandler'],
+  },
+  {
+    id: 'storm', group: 'load', short: 'Reconnect storm', steps: [6],
+    marks: ['i-history', 'a12'],
+    title: 'A reconnect storm floods the database',
+    lede: 'Each reconnect replays its gap. Thousands at once must not all reach the database.',
+    timeline: [
+      ['break', 'browser', 'Thousands of clients reconnect in the same seconds, and each one replays its gap.'],
+      ['handle', 'server', 'Replays read the recent updates in memory first, with no database call.'],
+      ['handle', 'server', 'At most `MaxConcurrentReplays` History calls run at the same time. A replay that waits longer than `ReplayTimeout` closes with `1013`.'],
+      ['recover', 'browser', 'The client reconnects with backoff and full jitter, so the tries spread out.'],
+    ],
+    settings: [
+      ['MaxConcurrentReplays', '8', 'The History calls at the same time on one instance'],
+      ['ReplayTimeout', '5 s', 'The wait for a slot plus the History call'],
+    ],
+    codes: [1013],
+    files: ['server.go · replay'],
+  },
+  {
+    id: 'full', group: 'load', short: 'Full instance', steps: [2],
+    marks: ['a2'],
+    title: 'An instance gets more sockets than it can carry',
+    lede: 'Each idle socket costs about 40 KB in the load test, so an instance needs a ceiling.',
+    timeline: [
+      ['break', 'server', 'An instance gets more sockets than its memory can carry.'],
+      ['handle', 'server', 'Above `MaxConnections`, the socket handler answers `503` before it redeems the ticket.'],
+      ['recover', 'browser', 'The client treats the failed handshake as a close and backs off. The ticket stays valid, and the load balancer can pick another instance.'],
+    ],
+    settings: [['MaxConnections', '10,000', 'The open sockets of one instance. 0 turns the limit off']],
+    codes: [],
+    files: ['server.go · SocketHandler, admit'],
+  },
+  {
+    id: 'sticky', group: 'load', short: 'Load stays on old instances', steps: [12],
+    marks: ['a12', 'i-retry'],
+    title: 'The load stays on old instances after a scale-out',
+    lede: 'Long-lived sockets never move by themselves.',
+    timeline: [
+      ['break', 'lb', 'After a scale-out, the old instances keep their sockets, and the new instances stay idle.'],
+      ['handle', 'server', 'Each socket closes at `MaxAge` minus a random value of up to 20 %, with `4000`.'],
+      ['recover', 'browser', 'The client reconnects within 1 s, and the load balancer can place it on a new instance.'],
+    ],
+    settings: [['MaxAge', '30 min', 'The age at which a socket closes, minus up to 20 %']],
+    codes: [4000],
+    files: ['connection.go · watch'],
+  },
+  {
+    id: 'auth-expiry', group: 'auth', short: 'Auth expires', steps: [3, 12, 1],
+    marks: ['a3', 'a12', 'i-retry', 'a1'],
+    title: 'The auth expires on an open socket',
+    lede: 'A socket can live longer than the session that opened it.',
+    timeline: [
+      ['break', 'app', 'The session or the token of the user ends while the socket is open.'],
+      ['handle', 'server', 'The server sets the end of the auth to the session expiry or `AuthTTL`, whichever comes first, and sends it in `welcome`. At that time it closes with `4001`.'],
+      ['recover', 'browser', 'The client asks for a new ticket at once. A `401` means that the user is signed out, and the client stops.'],
+    ],
+    settings: [['AuthTTL', '15 min', 'The longest auth of one socket. A shorter session expiry wins']],
+    codes: [4001],
+    files: ['server.go · serve', 'connection.go · watch'],
+  },
+  {
+    id: 'handshake-auth', group: 'auth', short: 'No headers on handshake', steps: [1, 2],
+    marks: ['a1', 'i-auth', 'i-issue', 'a2', 'i-redeem'],
+    title: 'A browser cannot send a token on the handshake',
+    lede: 'The WebSocket API of the browser has no way to set an Authorization header.',
+    timeline: [
+      ['break', 'browser', 'The browser cannot put a bearer token on the WebSocket handshake.'],
+      ['handle', 'browser', 'The client sends its session or token to the ticket endpoint, and gets a one-time ticket for the socket URL.'],
+      ['handle', 'server', 'The socket handler redeems the ticket. One statement deletes and reads it, so a ticket opens one socket only, and it expires after 30 s.'],
+      ['recover', 'app', 'Postgres keeps the tickets, so any instance can redeem them, and the load balancer needs no sticky sessions.'],
+    ],
+    settings: [['ticket TTL', '30 s', 'The second argument of store.NewPostgres']],
+    codes: [],
+    files: ['ticket/handler.go', 'ticket/redeemer.go', 'ticket/store/postgres.go'],
+  },
+  {
+    id: 'cross-site', group: 'auth', short: 'Cross-site socket', steps: [2],
+    marks: ['a2'],
+    title: 'A page on another site opens a socket for the user',
+    lede: 'Browsers do not apply CORS to WebSockets, so the server must check the origin itself.',
+    timeline: [
+      ['break', 'browser', 'A page on another site opens a socket to your API, and the browser sends the cookies of the user.'],
+      ['handle', 'server', '`websocket.Accept` refuses a request whose `Origin` is not the host or one of `OriginPatterns`, with `403`.'],
+      ['recover', 'server', 'Only pages on your own host, or on the hosts that you allow, can open a socket.'],
+    ],
+    settings: [['OriginPatterns', 'empty', 'The other hosts whose pages can open a socket']],
+    codes: [],
+    files: ['server.go · SocketHandler'],
+  },
+  {
+    id: 'forbidden', group: 'auth', short: 'Forbidden topic', steps: [5],
+    marks: ['a5', 'i-join', 'i-access'],
+    title: 'A user subscribes to a topic that they cannot read',
+    lede: 'The ticket says who the user is. Each subscription still needs its own check.',
+    timeline: [
+      ['break', 'browser', 'A user subscribes to a topic of another user.'],
+      ['handle', 'server', '`Access.CanSubscribe` refuses it, and the server answers an error with the code `forbidden`. The other topics on the socket keep working.'],
+      ['recover', 'browser', 'The client marks the topic forbidden, and does not subscribe to it again.'],
+    ],
+    settings: [],
+    codes: [],
+    files: ['connection.go · subscribe', 'your Access'],
+  },
+  {
+    id: 'abuse', group: 'auth', short: 'Client sends too much', steps: [5, 10],
+    marks: ['a5', 'a10a', 'a12'],
+    title: 'A client sends too much',
+    lede: 'A buggy or hostile client must not cost the server more than one socket.',
+    timeline: [
+      ['break', 'browser', 'A client sends messages in a loop, or one very large message.'],
+      ['handle', 'server', 'More than `MessagesPerSecond` (burst `MessageBurst`) closes the socket with `1008`. A message larger than `MaxMessageBytes` closes it with `1009`.'],
+      ['recover', 'browser', 'The client reconnects with backoff.'],
+    ],
+    settings: [
+      ['MessagesPerSecond', '10', 'The rate limit for client messages'],
+      ['MessageBurst', '20', 'The burst above the rate'],
+      ['MaxMessageBytes', '4,096', 'The largest client message'],
+    ],
+    codes: [1008, 1009],
+    files: ['connection.go · readLoop'],
+  },
+];
+
+const CLOSE_CODES = [
+  [1008, 'Server', 'Too many messages from the client', 'Reconnect with backoff', 'abuse'],
+  [1009, 'Server', 'A client message is larger than MaxMessageBytes', 'Reconnect with backoff', 'abuse'],
+  [1012, 'Server', 'The instance drains', 'Wait a random time of up to 3 s, then reconnect', 'deploy'],
+  [1013, 'Server', 'No History slot before ReplayTimeout', 'Reconnect with backoff', 'storm'],
+  [4000, 'Server', 'The socket reached its maximum age', 'Wait a random time of up to 1 s, then reconnect', 'sticky'],
+  [4001, 'Server', 'The auth expired', 'Get a new ticket and reconnect at once. Stop on a 401', 'auth-expiry'],
+  [4002, 'Server', 'The send queue is full', 'Reconnect with backoff, then replay or resync', 'slow-client'],
+  [4003, 'Server', 'No message from the client for two heartbeats', 'Reconnect with backoff', 'half-open'],
+  [4900, 'Client', 'A ping got no pong by the next ping', 'Drop the socket and reconnect with backoff', 'half-open'],
+];
+
+// The colors of the standalone SVG, which has no page around it. The page colors the same classes from its theme.
+const STANDALONE_STYLE = `
+  .ix-panel rect { fill: #f6f8fa; stroke: #d0d7de; }
+  .ix-panel.lane rect { fill: none; stroke: #8c959f; stroke-dasharray: 4 5; }
+  .ix-panel .pt { fill: #1f2328; font: 600 15px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+  .ix-panel .ps { fill: #59636e; font: 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .ix-box.lib rect { fill: #dfe8ff; stroke: #1f4fd1; }
+  .ix-box.yours rect { fill: #fdf1d6; stroke: #95520f; }
+  .ix-box .t { fill: #1f2328; font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+  .ix-box .l { fill: #59636e; font: 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .ix-arrow .line { stroke: #59636e; }
+  .ix-arrow .head { fill: #59636e; }
+  .ix-arrow .bg { fill: #ffffff; }
+  .ix-arrow .lbl { fill: #1f2328; font: 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .ix-arrow.inner .lbl { fill: #59636e; }
+`;
+
+function drawInteractions({ standalone = false } = {}) {
+  const text = (value) => String(value).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+  const { width, height } = DIAGRAM;
+  const parts = [];
+  if (standalone) parts.push(`<style>${STANDALONE_STYLE}</style>`, `<rect width="${width}" height="${height}" fill="#ffffff"/>`);
+
+  for (const panel of DIAGRAM.panels) {
+    const x = panel.lane ? panel.x + panel.w / 2 : panel.x + 14;
+    const anchor = panel.lane ? 'middle' : 'start';
+    parts.push(`<g class="ix-panel ${panel.lane ? 'lane' : ''}" data-panel="${panel.id}">`
+      + `<rect x="${panel.x}" y="${panel.y}" width="${panel.w}" height="${panel.h}" rx="10"/>`
+      + `<text class="pt" x="${x}" y="${panel.y + 20}" text-anchor="${anchor}">${text(panel.title)}</text>`
+      + `<text class="ps" x="${x}" y="${panel.y + 34}" text-anchor="${anchor}">${text(panel.sub)}</text></g>`);
+  }
+
+  for (const box of DIAGRAM.boxes) {
+    const lines = box.lines.map((line, index) =>
+      `<text class="l" x="${box.x + 10}" y="${box.y + 34 + index * 15}">${text(line)}</text>`).join('');
+    const titleY = box.lines.length ? box.y + 19 : box.y + box.h / 2 + 5;
+    parts.push(`<g class="ix-box ${box.kind}" data-box="${box.id}">`
+      + `<rect x="${box.x}" y="${box.y}" width="${box.w}" height="${box.h}" rx="6"/>`
+      + `<text class="t" x="${box.x + 10}" y="${titleY}">${text(box.title)}</text>${lines}</g>`);
+  }
+
+  for (const arrow of DIAGRAM.arrows) {
+    const points = arrow.points;
+    const head = (tip, before) => {
+      const dx = Math.sign(tip[0] - before[0]);
+      const dy = Math.sign(tip[1] - before[1]);
+      const back = [tip[0] - dx * 9, tip[1] - dy * 9];
+      return `<polygon class="head" points="${tip[0]},${tip[1]} ${back[0] - dy * 5},${back[1] + dx * 5} ${back[0] + dy * 5},${back[1] - dx * 5}"/>`;
+    };
+    const d = 'M ' + points.map(([x, y]) => `${x} ${y}`).join(' L ');
+    const heads = head(points.at(-1), points.at(-2)) + (arrow.both ? head(points[0], points[1]) : '');
+    let label = '';
+    if (arrow.label) {
+      const anchor = arrow.anchor ?? 'middle';
+      const labelWidth = arrow.label.length * 6.3 + 8;
+      const left = anchor === 'start' ? arrow.at[0] - 4 : arrow.at[0] - labelWidth / 2;
+      label = `<rect class="bg" x="${left}" y="${arrow.at[1] - 11}" width="${labelWidth}" height="15" rx="3"/>`
+        + `<text class="lbl" x="${arrow.at[0]}" y="${arrow.at[1]}" text-anchor="${anchor}">${text(arrow.label)}</text>`;
+    }
+    const point = arrow.step ? ` data-step="${arrow.step}" tabindex="0" role="button" aria-label="${text(arrow.label)}"` : '';
+    parts.push(`<g class="ix-arrow ${arrow.step ? 'is-point' : 'inner'}" data-arrow="${arrow.id}"${point}>`
+      + `<path class="hit" d="${d}" fill="none" stroke="transparent" stroke-width="14"/>`
+      + `<path class="line" d="${d}" fill="none" stroke-width="1.6"/>${heads}${label}</g>`);
+  }
+
+  const size = standalone ? ` width="${width}" height="${height}"` : '';
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}"${size} role="img" aria-label="The browser client, the load balancer, the push server and your service, with a numbered arrow for each interaction">${parts.join('')}</svg>`;
+}
+
+// </shared>
+
+const state = { failure: 'half-open', step: null };
+const diagramHolder = document.getElementById('diagram');
+const detail = document.getElementById('detail');
+
+function esc(text) {
+  return String(text).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+}
+
+function rich(text) {
+  return esc(text).replace(/`([^`]+)`/g, '<code>$1</code>');
+}
+
+function drawDiagram() {
+  diagramHolder.innerHTML = drawInteractions();
+}
+
+function drawPicker() {
+  const holder = document.getElementById('picker-groups');
+  holder.innerHTML = GROUPS.map((group) => `
+    <div class="picker-row">
+      <h3>${esc(group.title)}</h3>
+      <div class="pills">
+        ${FAILURES.filter((f) => f.group === group.id).map((f) =>
+          `<button type="button" class="pill" data-failure="${f.id}" aria-pressed="false">${esc(f.short)}</button>`).join('')}
+      </div>
+    </div>`).join('');
+}
+
+function drawCodes() {
+  document.getElementById('code-rows').innerHTML = CLOSE_CODES.map(([code, by, meaning, action, failure]) => {
+    const f = FAILURES.find((item) => item.id === failure);
+    return `<tr data-code="${code}">
+      <td>${code}</td><td>${esc(by)}</td><td>${esc(meaning)}</td><td>${esc(action)}</td>
+      <td><button type="button" class="link-button" data-failure="${f.id}">${esc(f.short)}</button></td>
+    </tr>`;
+  }).join('');
+}
+
+function stepChip(id) {
+  const step = STEPS.find((s) => s.id === id);
+  return `<button type="button" class="chip" data-step="${id}"><span class="n">${id}</span>${esc(step.title)}</button>`;
+}
+
+function renderFailure(f) {
+  const group = GROUPS.find((g) => g.id === f.group);
+  const settings = f.settings.length ? `
+    <div class="section">
+      <h3>Settings</h3>
+      <table class="settings"><tbody>
+        ${f.settings.map(([name, value, note]) => `<tr><td>${esc(name)}</td><td>${esc(value)}</td><td>${esc(note)}</td></tr>`).join('')}
+      </tbody></table>
+    </div>` : '';
+  detail.innerHTML = `
+    <div class="eyebrow">Failure · ${esc(group.title)}</div>
+    <h2>${esc(f.title)}</h2>
+    <p class="lede">${rich(f.lede)}</p>
+    <div class="section">
+      <h3>Where it happens</h3>
+      <div class="chips">${f.steps.slice().sort((a, b) => a - b).map(stepChip).join('')}</div>
+    </div>
+    <div class="section">
+      <h3>What happens</h3>
+      <ol class="timeline">
+        ${f.timeline.map(([kind, actor, text]) => `
+          <li class="stage-item">
+            <span class="kind kind-${kind}">${{ break: 'Breaks', detect: 'Detects', handle: 'Handles', recover: 'Recovers' }[kind]}</span>
+            <div class="stage-body"><span class="actor actor-${actor}">${esc(ACTORS[actor])}</span><span>${rich(text)}</span></div>
+          </li>`).join('')}
+      </ol>
+    </div>
+    ${settings}
+    <div class="section">
+      <h3>Code</h3>
+      <div class="files">${f.files.map((file) => `<span class="file">${esc(file)}</span>`).join('')}</div>
+    </div>`;
+}
+
+function renderStep(step) {
+  const failures = FAILURES.filter((f) => f.steps.includes(step.id));
+  const route = step.both ? `${ACTORS[step.from]} ⇄ ${ACTORS[step.to]}` : `${ACTORS[step.from]} → ${ACTORS[step.to]}`;
+  detail.innerHTML = `
+    <div class="eyebrow">Interaction point ${step.id} · ${esc(route)}</div>
+    <h2>${esc(step.title)}</h2>
+    <pre class="wire">${esc(step.wire)}</pre>
+    <ul class="points">${step.points.map((p) => `<li>${rich(p)}</li>`).join('')}</ul>
+    <div class="section">
+      <h3>Failures at this point</h3>
+      <div class="chips">${failures.length
+        ? failures.map((f) => `<button type="button" class="chip" data-failure="${f.id}">${esc(f.short)}</button>`).join('')
+        : '<span class="lede">None of the listed failures starts here.</span>'}</div>
+    </div>
+    <div class="section">
+      <h3>Code</h3>
+      <div class="files">${step.files.map((file) => `<span class="file">${esc(file)}</span>`).join('')}</div>
+    </div>`;
+}
+
+function renderOverview() {
+  detail.innerHTML = `
+    <div class="eyebrow">Overview</div>
+    <h2>Twelve interaction points</h2>
+    <p class="lede">Click a numbered arrow to see what goes over the wire there, or pick a failure above.</p>
+    <div class="section">
+      <h3>Points</h3>
+      <div class="chips">${STEPS.map((s) => stepChip(s.id)).join('')}</div>
+    </div>`;
+}
+
+function render() {
+  const failure = FAILURES.find((f) => f.id === state.failure) ?? null;
+  const step = STEPS.find((s) => s.id === state.step) ?? null;
+
+  const hitArrows = new Set(failure?.marks ?? []);
+  const hitBoxes = new Set();
+  for (const arrow of DIAGRAM.arrows) {
+    if (hitArrows.has(arrow.id)) [arrow.from, arrow.to].forEach((id) => hitBoxes.add(id));
+  }
+  for (const group of diagramHolder.querySelectorAll('.ix-arrow')) {
+    const hit = hitArrows.has(group.dataset.arrow);
+    const active = Number(group.dataset.step) === state.step;
+    group.classList.toggle('is-hit', hit);
+    group.classList.toggle('is-active', active);
+    group.classList.toggle('is-dim', failure !== null && !hit && !active);
+    if (group.dataset.step) group.setAttribute('aria-pressed', String(active));
+  }
+  for (const group of diagramHolder.querySelectorAll('.ix-box')) {
+    const hit = hitBoxes.has(group.dataset.box);
+    group.classList.toggle('is-hit', hit);
+    group.classList.toggle('is-dim', failure !== null && !hit);
+  }
+  for (const pill of document.querySelectorAll('.pill')) {
+    pill.setAttribute('aria-pressed', String(pill.dataset.failure === state.failure));
+  }
+  for (const row of document.querySelectorAll('#code-rows tr')) {
+    row.classList.toggle('is-related', failure !== null && failure.codes.includes(Number(row.dataset.code)));
+  }
+
+  if (step) renderStep(step);
+  else if (failure) renderFailure(failure);
+  else renderOverview();
+}
+
+function select(next) {
+  Object.assign(state, next);
+  const hash = state.step ? `step-${state.step}` : state.failure ?? '';
+  if (location.hash.slice(1) !== hash) history.replaceState(null, '', hash ? `#${hash}` : location.pathname + location.search);
+  render();
+}
+
+function fromHash() {
+  const hash = decodeURIComponent(location.hash.slice(1));
+  const stepMatch = /^step-(\d+)$/.exec(hash);
+  if (stepMatch && STEPS.some((s) => s.id === Number(stepMatch[1]))) {
+    state.step = Number(stepMatch[1]);
+  } else if (FAILURES.some((f) => f.id === hash)) {
+    state.failure = hash;
+    state.step = null;
+  }
+}
+
+document.addEventListener('click', (event) => {
+  const failureButton = event.target.closest('[data-failure]');
+  if (failureButton) {
+    select({ failure: failureButton.dataset.failure, step: null });
+    if (failureButton.closest('#code-rows')) document.querySelector('.stage').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    return;
+  }
+  const stepTarget = event.target.closest('[data-step]');
+  if (stepTarget) {
+    const id = Number(stepTarget.dataset.step);
+    select({ step: state.step === id ? null : id });
+  }
+});
+
+diagramHolder.addEventListener('keydown', (event) => {
+  const arrow = event.target.closest('.ix-arrow.is-point');
+  if (!arrow || (event.key !== 'Enter' && event.key !== ' ')) return;
+  event.preventDefault();
+  const id = Number(arrow.dataset.step);
+  select({ step: state.step === id ? null : id });
+});
+
+document.getElementById('clear-failure').addEventListener('click', () => select({ failure: null, step: null }));
+window.addEventListener('hashchange', () => { fromHash(); render(); });
+
+drawPicker();
+drawDiagram();
+drawCodes();
+fromHash();
+render();
+</script>
+</body>
+</html>

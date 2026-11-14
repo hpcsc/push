@@ -11,6 +11,8 @@
 
 A project gives the module the history of its updates, its access rules and its ticket store. The module does the rest.
 
+[docs/failures.md](docs/failures.md) shows where the client and the server interact, and how each side handles each failure. [docs/failure-map.html](docs/failure-map.html) is an interactive version of the same page.
+
 | Package | Contents |
 | --- | --- |
 | `github.com/hpcsc/push` | The push server, its settings, and the interfaces that a project implements |
@@ -366,4 +368,4 @@ flowchart LR
 
 ## Development
 
-`task check` runs every check that CI runs: the Go lint, the Go tests, `govulncheck`, and the unit tests and the end-to-end tests of the browser client. It needs Go, Node and Docker: `task test` starts Postgres on port 5443 for the tests of the Postgres ticket store, and `task db:stop` stops it.
+`task check` runs every check that CI runs: the Go lint, the Go tests, `govulncheck`, the unit tests and the end-to-end tests of the browser client, and a check that `docs/failures.md` and `docs/interactions.svg` match `docs/failure-map.html`. After a change to the failure map, run `task docs`. It needs Go, Node and Docker: `task test` starts Postgres on port 5443 for the tests of the Postgres ticket store, and `task db:stop` stops it.

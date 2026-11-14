@@ -22,6 +22,9 @@ jobs:
       - name: Lint
         run: task lint
 
+      - name: Check that the docs match the failure map
+        run: task docs:check
+
       - name: Test
         run: task test
 

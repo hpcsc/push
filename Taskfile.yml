@@ -70,10 +70,22 @@ tasks:
     cmds:
       - npm run test:e2e
 
+  docs:
+    desc: Write docs/failures.md and docs/interactions.svg from docs/failure-map.html
+    cmds:
+      - node docs/generate.mjs
+
+  docs:check:
+    desc: Fail when docs/failures.md or docs/interactions.svg is older than docs/failure-map.html
+    cmds:
+      - node docs/generate.mjs
+      - git diff --exit-code -- docs/failures.md docs/interactions.svg
+
   check:
     desc: Run every check that CI runs
     cmds:
       - task: lint
+      - task: docs:check
       - task: test
       - task: vulnerabilities
       - task: browser:check
