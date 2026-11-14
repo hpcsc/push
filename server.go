@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/hpcsc/push/internal/recent"
 )
 
 var errReplayBusy = errors.New("no free replay slot before the replay timeout")
@@ -24,7 +25,7 @@ type Server struct {
 	metrics  *metrics
 	logger   *slog.Logger
 
-	recentEvents *recentEvents
+	recentEvents *recent.Events[delivery]
 	replaySlots  chan struct{}
 	admitted     atomic.Int64
 
@@ -46,7 +47,7 @@ func NewServer(history History, access Access, settings Settings, logger *slog.L
 		settings:     settings,
 		metrics:      newMetrics(),
 		logger:       logger,
-		recentEvents: newRecentEvents(settings.MaxRecentEvents, settings.MaxReplayEvents),
+		recentEvents: recent.NewEvents[delivery](settings.MaxRecentEvents, settings.MaxReplayEvents),
 		replaySlots:  make(chan struct{}, settings.MaxConcurrentReplays),
 		connections:  make(map[*connection]struct{}),
 		topics:       make(map[string]map[*connection]struct{}),
@@ -165,7 +166,7 @@ func (s *Server) Publish(e Event) {
 	}
 
 	// the recent events get the event before the subscribers do: a subscription that joins between the two then finds it in the replay
-	s.recentEvents.add(d)
+	s.recentEvents.Add(e.Topic, e.Position, d)
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -177,13 +178,13 @@ func (s *Server) Publish(e Event) {
 
 // replay returns errReplayBusy when no History slot is free before the replay timeout.
 func (s *Server) replay(ctx context.Context, topic, after string) ([]delivery, error) {
-	recent, err := s.recentEvents.after(topic, after)
+	held, err := s.recentEvents.After(topic, after)
 	if err == nil {
-		s.metrics.replayedFromRecentEvents(len(recent))
-		return recent, nil
+		s.metrics.replayedFromRecentEvents(len(held))
+		return held, nil
 	}
-	if !errors.Is(err, errNotInRecentEvents) {
-		return nil, err
+	if errors.Is(err, recent.ErrGapTooLarge) {
+		return nil, ErrReplayUnavailable
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, s.settings.ReplayTimeout)

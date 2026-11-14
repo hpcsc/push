@@ -278,6 +278,9 @@ flowchart TB
     subgraph sendPkg["push/internal/send"]
         queue["Queue"]
     end
+    subgraph recentPkg["push/internal/recent"]
+        recentEvents["Events"]
+    end
 
     source -->|Publish| server
     historyAdapter -->|implements| history
@@ -290,6 +293,7 @@ flowchart TB
     server --> access
     server --> auth
     server -->|one for each connection| queue
+    server -->|last events for replays| recentEvents
     history --> event
     handler --> store
     handler --> auth
@@ -300,7 +304,7 @@ flowchart TB
 
     classDef lib fill:#dbeafe,stroke:#1d4ed8,color:#111827
     classDef yours fill:#fef3c7,stroke:#b45309,color:#111827
-    class server,settings,event,history,access,auth,handler,redeemer,store,memory,queue lib
+    class server,settings,event,history,access,auth,handler,redeemer,store,memory,queue,recentEvents lib
     class source,historyAdapter,accessAdapter,storeAdapter,authenticate yours
 ```
 
@@ -314,7 +318,7 @@ flowchart LR
     connection["connection<br/>one socket"]
     client["client<br/>auth, reconnect, slow mode"]
     subscription["subscription<br/>cursor of one topic"]
-    recent["recentEvents<br/>last events of each topic"]
+    recent["recent.Events<br/>last events of each topic"]
     delivery["delivery<br/>an event and its frame"]
     message["serverMessage<br/>clientMessage, frame"]
     event["Event"]
@@ -324,7 +328,7 @@ flowchart LR
 
     server -->|deliver, close| connection
     connection -->|join, leave, replay| server
-    server -->|add, after| recent
+    server -->|Add, After| recent
     server -->|EventsAfter when the recent events cannot answer| history
     server -->|one for each published event| delivery
     connection --> client
@@ -333,7 +337,6 @@ flowchart LR
     connection --> queue
     connection --> message
     subscription --> delivery
-    recent --> delivery
     delivery --> event
     delivery --> message
 ```
