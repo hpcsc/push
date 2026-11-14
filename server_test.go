@@ -221,6 +221,24 @@ func TestServer(t *testing.T) {
 			}
 			require.Less(t, len(positions), 5)
 		})
+
+		t.Run("keeps every update that has no key for a slow client", func(t *testing.T) {
+			settings := testSettings()
+			settings.SlowWriteDelay = 200 * time.Millisecond
+			h := startServer(t, memoryHistory{}, settings, alice())
+			conn := h.dialSlow(t)
+			h.subscribe(t, conn, "board:red", position(0))
+
+			for n := range 5 {
+				h.server.Publish(push.Update{Topic: "board:red", Position: position(n + 1), Data: json.RawMessage(`{}`)})
+			}
+
+			var positions []string
+			for !slices.Contains(positions, position(5)) {
+				positions = append(positions, h.read(t, conn).Position)
+			}
+			require.Equal(t, []string{position(1), position(2), position(3), position(4), position(5)}, positions)
+		})
 	})
 
 	t.Run("settings", func(t *testing.T) {

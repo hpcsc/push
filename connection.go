@@ -181,6 +181,10 @@ func (c *connection) subscribe(topic string, after string) {
 	}
 
 	s := newSubscription(after, func(d delivery) error {
+		// an update with no key holds a change, so it must never replace another update
+		if d.update.Key == "" {
+			return c.sendFrame("", d.frame)
+		}
 		return c.sendFrame(topic+" "+d.update.Key, d.frame)
 	})
 
