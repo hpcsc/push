@@ -104,8 +104,8 @@ httpServer.Shutdown(ctx)
 ```
 
 - `tickets` is your `ticket.Store`, for example `store.NewMemory(30 * time.Second)` in a test.
-- `authenticate` is a `func(*http.Request) (push.Auth, error)`. It returns the user of the request and the end of their auth, for example the expiry of the session. For a request without valid credentials, it returns `push.ErrUnauthenticated`, and the handler answers 401. Another error gives 500.
-- `SocketHandler` takes a function of the same type. A project with its own handshake, for example a cookie on the same site, gives its own function and needs no tickets.
+- `authenticate` is a `push.AuthenticateFunc`: a `func(*http.Request) (push.Auth, error)`. It returns the user of the request and the end of their auth, for example the expiry of the session. For a request without valid credentials, it returns `push.ErrUnauthenticated`, and the handler answers 401. Another error gives 500.
+- `SocketHandler` also takes a `push.AuthenticateFunc`. A project with its own handshake, for example a cookie on the same site, gives its own function and needs no tickets.
 - `http.Server.Shutdown` does not wait for WebSockets, so call `Drain` first.
 
 ## Events

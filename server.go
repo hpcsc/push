@@ -82,8 +82,7 @@ func (s *Server) serve(ctx context.Context, ws *websocket.Conn, client client) {
 }
 
 // SocketHandler opens a WebSocket for a request that authenticate accepts, and serves it until it closes.
-// authenticate returns ErrUnauthenticated for a request without valid credentials.
-func (s *Server) SocketHandler(authenticate func(*http.Request) (Auth, error)) http.Handler {
+func (s *Server) SocketHandler(authenticate AuthenticateFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s.Draining() {
 			http.Error(w, "this instance is draining", http.StatusServiceUnavailable)

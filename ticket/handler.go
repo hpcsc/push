@@ -9,9 +9,8 @@ import (
 	"github.com/hpcsc/push"
 )
 
-// Handler answers {"ticket": "..."} when authenticate accepts the request. authenticate returns
-// push.ErrUnauthenticated for a request without valid credentials.
-func Handler(store Store, authenticate func(*http.Request) (push.Auth, error), logger *slog.Logger) http.Handler {
+// Handler answers {"ticket": "..."} when authenticate accepts the request.
+func Handler(store Store, authenticate push.AuthenticateFunc, logger *slog.Logger) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth, err := authenticate(r)
 		if errors.Is(err, push.ErrUnauthenticated) {

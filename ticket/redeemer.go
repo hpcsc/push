@@ -9,7 +9,7 @@ import (
 )
 
 // Redeemer authenticates a socket request by the one-time ticket in the ticket parameter of its URL.
-func Redeemer(store Store) func(*http.Request) (push.Auth, error) {
+func Redeemer(store Store) push.AuthenticateFunc {
 	return func(r *http.Request) (push.Auth, error) {
 		auth, err := store.Redeem(r.Context(), r.URL.Query().Get("ticket"))
 		if errors.Is(err, ErrInvalid) {
