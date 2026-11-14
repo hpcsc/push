@@ -1,0 +1,5 @@
+[tools]
+go = "1.26.11"
+"aqua:go-task/task" = "3.53.1"
+"aqua:gotestyourself/gotestsum" = "1.13.0"
+"go:golang.org/x/vuln/cmd/govulncheck" = "1.8.0"
