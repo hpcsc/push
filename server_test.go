@@ -144,9 +144,9 @@ func TestServer(t *testing.T) {
 			require.Equal(t, websocket.StatusPolicyViolation, h.readUntilClose(t, conn))
 		})
 
-		t.Run("closes with 1009 when a message is larger than the read limit", func(t *testing.T) {
+		t.Run("closes with 1009 when a message is larger than MaxMessageBytes", func(t *testing.T) {
 			settings := testSettings()
-			settings.ReadLimit = 64
+			settings.MaxMessageBytes = 64
 			h := startServer(t, memoryHistory{}, settings, alice())
 			conn := h.dial(t)
 
@@ -181,7 +181,7 @@ func TestServer(t *testing.T) {
 			h := startServer(t, memoryHistory{}, settings, alice())
 			conn := h.dial(t)
 
-			require.Equal(t, push.CloseTooOld, h.readUntilClose(t, conn))
+			require.Equal(t, push.CloseMaxAge, h.readUntilClose(t, conn))
 		})
 	})
 
@@ -189,7 +189,7 @@ func TestServer(t *testing.T) {
 		t.Run("closes with 4002 when the send queue is full", func(t *testing.T) {
 			settings := testSettings()
 			settings.SendQueueSize = 2
-			settings.ReplayLimit = 1
+			settings.MaxReplayEvents = 1
 			settings.SlowWriteDelay = 100 * time.Millisecond
 			h := startServer(t, memoryHistory{}, settings, alice())
 			conn := h.dialSlow(t)
@@ -222,14 +222,14 @@ func TestServer(t *testing.T) {
 	})
 
 	t.Run("settings", func(t *testing.T) {
-		t.Run("refuses a replay limit that is not smaller than the send queue", func(t *testing.T) {
+		t.Run("refuses MaxReplayEvents that is not smaller than SendQueueSize", func(t *testing.T) {
 			settings := testSettings()
 			settings.SendQueueSize = 64
-			settings.ReplayLimit = 64
+			settings.MaxReplayEvents = 64
 
 			_, err := push.NewServer(memoryHistory{}, topicAccess{}, settings, slog.New(slog.DiscardHandler))
 
-			require.ErrorContains(t, err, "the replay limit (64) must be smaller than the send queue (64)")
+			require.ErrorContains(t, err, "MaxReplayEvents (64) must be smaller than SendQueueSize (64)")
 		})
 
 		t.Run("refuses a heartbeat interval of 0", func(t *testing.T) {
@@ -386,7 +386,7 @@ func TestServer(t *testing.T) {
 		})
 	})
 
-	t.Run("replay from memory", func(t *testing.T) {
+	t.Run("replay from recent events", func(t *testing.T) {
 		t.Run("replays published events with no History call", func(t *testing.T) {
 			history := &countingHistory{}
 			h := startServer(t, history, testSettings(), alice())
@@ -403,7 +403,7 @@ func TestServer(t *testing.T) {
 			require.Zero(t, history.calls.Load())
 		})
 
-		t.Run("reads History for a cursor before the first event in memory", func(t *testing.T) {
+		t.Run("reads History for a cursor before the first recent event", func(t *testing.T) {
 			history := &countingHistory{memoryHistory: memoryHistory{events: []push.Event{
 				cardEvent("board:red", 1), cardEvent("board:red", 2), cardEvent("board:red", 3),
 			}}}
@@ -418,9 +418,9 @@ func TestServer(t *testing.T) {
 			require.Equal(t, int32(1), history.calls.Load())
 		})
 
-		t.Run("asks for a resync with no History call when memory dropped an event after the cursor", func(t *testing.T) {
+		t.Run("asks for a resync with no History call when the recent events dropped an event after the cursor", func(t *testing.T) {
 			settings := testSettings()
-			settings.ReplayLimit = 2
+			settings.MaxReplayEvents = 2
 			history := &countingHistory{}
 			h := startServer(t, history, settings, alice())
 			for n := range 3 {
@@ -434,9 +434,9 @@ func TestServer(t *testing.T) {
 			require.Zero(t, history.calls.Load())
 		})
 
-		t.Run("reads History for a topic that memory dropped to stay under its total", func(t *testing.T) {
+		t.Run("reads History for a topic that the recent events dropped to stay under MaxRecentEvents", func(t *testing.T) {
 			settings := testSettings()
-			settings.RecentEvents = 2
+			settings.MaxRecentEvents = 2
 			history := &countingHistory{memoryHistory: memoryHistory{events: []push.Event{
 				cardEvent("board:red", 1), cardEvent("board:red", 2),
 			}}}
@@ -698,12 +698,12 @@ func testSettings() push.Settings {
 		AuthTTL:              time.Hour,
 		MaxAge:               time.Hour,
 		SendQueueSize:        64,
-		ReplayLimit:          50,
-		RecentEvents:         1000,
+		MaxReplayEvents:      50,
+		MaxRecentEvents:      1000,
 		MaxConcurrentReplays: 4,
 		ReplayTimeout:        time.Second,
 		WriteTimeout:         time.Second,
-		ReadLimit:            4096,
+		MaxMessageBytes:      4096,
 		MessagesPerSecond:    100,
 		MessageBurst:         100,
 		MaxConnections:       100,

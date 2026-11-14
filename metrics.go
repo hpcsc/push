@@ -6,34 +6,34 @@ import (
 )
 
 type metrics struct {
-	all        *expvar.Map
-	opened     *expvar.Int
-	refused    *expvar.Int
-	reconnects *expvar.Int
-	closed     *expvar.Map
-	sent       *expvar.Int
-	replaced   *expvar.Int
-	replayed   *expvar.Int
-	fromMemory *expvar.Int
-	fromStore  *expvar.Int
-	resyncs    *expvar.Int
-	latency    *expvar.Map
+	all              *expvar.Map
+	opened           *expvar.Int
+	refused          *expvar.Int
+	reconnects       *expvar.Int
+	closed           *expvar.Map
+	sent             *expvar.Int
+	replaced         *expvar.Int
+	replayed         *expvar.Int
+	fromRecentEvents *expvar.Int
+	fromHistory      *expvar.Int
+	resyncs          *expvar.Int
+	latency          *expvar.Map
 }
 
 func newMetrics() *metrics {
 	m := &metrics{
-		all:        new(expvar.Map).Init(),
-		opened:     new(expvar.Int),
-		refused:    new(expvar.Int),
-		reconnects: new(expvar.Int),
-		closed:     new(expvar.Map).Init(),
-		sent:       new(expvar.Int),
-		replaced:   new(expvar.Int),
-		replayed:   new(expvar.Int),
-		fromMemory: new(expvar.Int),
-		fromStore:  new(expvar.Int),
-		resyncs:    new(expvar.Int),
-		latency:    new(expvar.Map).Init(),
+		all:              new(expvar.Map).Init(),
+		opened:           new(expvar.Int),
+		refused:          new(expvar.Int),
+		reconnects:       new(expvar.Int),
+		closed:           new(expvar.Map).Init(),
+		sent:             new(expvar.Int),
+		replaced:         new(expvar.Int),
+		replayed:         new(expvar.Int),
+		fromRecentEvents: new(expvar.Int),
+		fromHistory:      new(expvar.Int),
+		resyncs:          new(expvar.Int),
+		latency:          new(expvar.Map).Init(),
 	}
 
 	m.all.Set("connections_opened", m.opened)
@@ -43,8 +43,8 @@ func newMetrics() *metrics {
 	m.all.Set("messages_sent", m.sent)
 	m.all.Set("messages_replaced", m.replaced)
 	m.all.Set("events_replayed", m.replayed)
-	m.all.Set("replays_from_memory", m.fromMemory)
-	m.all.Set("replays_from_history", m.fromStore)
+	m.all.Set("replays_from_recent_events", m.fromRecentEvents)
+	m.all.Set("replays_from_history", m.fromHistory)
 	m.all.Set("resyncs", m.resyncs)
 	m.all.Set("push_latency", m.latency)
 
@@ -85,13 +85,13 @@ func (m *metrics) messageReplaced() {
 	m.replaced.Add(1)
 }
 
-func (m *metrics) replayedFromMemory(count int) {
-	m.fromMemory.Add(1)
+func (m *metrics) replayedFromRecentEvents(count int) {
+	m.fromRecentEvents.Add(1)
 	m.replayed.Add(int64(count))
 }
 
 func (m *metrics) replayedFromHistory(count int) {
-	m.fromStore.Add(1)
+	m.fromHistory.Add(1)
 	m.replayed.Add(int64(count))
 }
 

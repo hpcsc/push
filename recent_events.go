@@ -6,7 +6,7 @@ import (
 	"sync"
 )
 
-var errNotInMemory = errors.New("memory does not hold every event after the position")
+var errNotInRecentEvents = errors.New("the recent events do not hold every event after the position")
 
 // recentEvents keeps the last published events of each topic, so that a short gap replays with no History call.
 // It trusts the source: each topic gets every one of its events, in position order.
@@ -57,23 +57,23 @@ func (r *recentEvents) add(d delivery) {
 	}
 }
 
-// after returns errNotInMemory when only History can answer, and ErrReplayUnavailable when the gap is too large for any replay.
+// after returns errNotInRecentEvents when only History can answer, and ErrReplayUnavailable when the gap is too large for any replay.
 func (r *recentEvents) after(topic, position string) ([]delivery, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	element, ok := r.byTopic[topic]
 	if !ok {
-		return nil, errNotInMemory
+		return nil, errNotInRecentEvents
 	}
 
 	events := element.Value.(*topicEvents)
 	if position < events.coveredAfter {
-		// memory dropped an event after the position and still holds a full ring after it, so the gap is larger than the replay limit
+		// the ring dropped an event after the position and still holds a full ring after it, so the gap is larger than MaxReplayEvents
 		if events.dropped {
 			return nil, ErrReplayUnavailable
 		}
-		return nil, errNotInMemory
+		return nil, errNotInRecentEvents
 	}
 
 	return events.after(position), nil

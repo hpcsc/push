@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	CloseTooOld          websocket.StatusCode = 4000
+	CloseMaxAge          websocket.StatusCode = 4000
 	CloseAuthExpired     websocket.StatusCode = 4001
 	CloseSendQueueFull   websocket.StatusCode = 4002
 	CloseHeartbeatMissed websocket.StatusCode = 4003
@@ -38,9 +38,9 @@ type connection struct {
 
 	lastSeen atomic.Int64
 
-	ctx      context.Context
-	cancel   context.CancelFunc
-	stopOnce sync.Once
+	ctx     context.Context
+	cancel  context.CancelFunc
+	endOnce sync.Once
 
 	mu            sync.Mutex
 	subscriptions map[string]*subscription
@@ -69,7 +69,7 @@ func newConnection(ctx context.Context, server *Server, ws *websocket.Conn, clie
 }
 
 func (c *connection) run() {
-	c.send("", outbound{
+	c.send("", serverMessage{
 		Type:          "welcome",
 		Instance:      c.server.settings.Instance,
 		Connection:    c.id,
@@ -109,18 +109,18 @@ func (c *connection) topics() []string {
 	return slices.Collect(maps.Keys(c.subscriptions))
 }
 
-func (c *connection) stop(code websocket.StatusCode, reason string) {
-	c.stopOnce.Do(func() {
+func (c *connection) close(code websocket.StatusCode, reason string) {
+	c.endOnce.Do(func() {
 		c.server.metrics.connectionClosed(fmt.Sprintf("server_%d", code))
 		c.server.logger.Info("connection closes", "connection", c.id, "user", c.client.auth.User, "code", int(code), "reason", reason)
 		c.cancel()
-		// Publish calls stop with the server lock held, and Close can wait 10 s for the client
+		// Publish calls close with the server lock held, and Close can wait 10 s for the client
 		go c.ws.Close(code, reason)
 	})
 }
 
 func (c *connection) end(cause string, err error) {
-	c.stopOnce.Do(func() {
+	c.endOnce.Do(func() {
 		c.server.metrics.connectionClosed(cause)
 		c.server.logger.Info("connection ended", "connection", c.id, "user", c.client.auth.User, "cause", cause, "error", err)
 		c.cancel()
@@ -129,7 +129,7 @@ func (c *connection) end(cause string, err error) {
 
 func (c *connection) readLoop() error {
 	for {
-		// a canceled read context makes the library close with 1008, before the close code from stop goes out
+		// a canceled read context makes the library close with 1008, before the close code from close goes out
 		_, data, err := c.ws.Read(context.Background())
 		if err != nil {
 			return err
@@ -142,7 +142,7 @@ func (c *connection) readLoop() error {
 		}
 
 		if !c.limiter.Allow() {
-			c.stop(websocket.StatusPolicyViolation, "too many messages")
+			c.close(websocket.StatusPolicyViolation, "too many messages")
 			continue
 		}
 
@@ -151,32 +151,32 @@ func (c *connection) readLoop() error {
 }
 
 func (c *connection) handle(data []byte) {
-	var msg inbound
+	var msg clientMessage
 	if err := json.Unmarshal(data, &msg); err != nil {
-		c.send("", outbound{Type: "error", Code: "bad_message"})
+		c.send("", serverMessage{Type: "error", Code: "bad_message"})
 		return
 	}
 
 	switch msg.Type {
 	case "ping":
-		c.send("", outbound{Type: "pong", ID: msg.ID})
+		c.send("", serverMessage{Type: "pong", ID: msg.ID})
 	case "subscribe":
 		if msg.After == nil {
-			c.send("", outbound{Type: "error", Topic: msg.Topic, Code: "missing_after"})
+			c.send("", serverMessage{Type: "error", Topic: msg.Topic, Code: "missing_after"})
 			return
 		}
 		c.subscribe(msg.Topic, *msg.After)
 	case "unsubscribe":
 		c.unsubscribe(msg.Topic)
-		c.send("", outbound{Type: "unsubscribed", Topic: msg.Topic})
+		c.send("", serverMessage{Type: "unsubscribed", Topic: msg.Topic})
 	default:
-		c.send("", outbound{Type: "error", Code: "unknown_type"})
+		c.send("", serverMessage{Type: "error", Code: "unknown_type"})
 	}
 }
 
 func (c *connection) subscribe(topic string, after string) {
 	if !c.server.access.CanSubscribe(c.client.auth.User, topic) {
-		c.send("", outbound{Type: "error", Topic: topic, Code: "forbidden"})
+		c.send("", serverMessage{Type: "error", Topic: topic, Code: "forbidden"})
 		return
 	}
 
@@ -192,18 +192,18 @@ func (c *connection) subscribe(topic string, after string) {
 	replayed, err := c.server.replay(c.ctx, topic, after)
 	switch {
 	case errors.Is(err, errReplayBusy):
-		c.stop(websocket.StatusTryAgainLater, "too many replays")
+		c.close(websocket.StatusTryAgainLater, "too many replays")
 	case errors.Is(err, ErrReplayUnavailable):
 		c.unsubscribe(topic)
 		c.server.metrics.resyncSent()
-		c.send("", outbound{Type: "resync", Topic: topic})
+		c.send("", serverMessage{Type: "resync", Topic: topic})
 	case err != nil:
 		c.server.logger.Error("replay failed", "connection", c.id, "topic", topic, "error", err)
 		c.unsubscribe(topic)
-		c.send("", outbound{Type: "error", Topic: topic, Code: "replay_failed"})
+		c.send("", serverMessage{Type: "error", Topic: topic, Code: "replay_failed"})
 	default:
 		count := len(replayed)
-		if c.send("", outbound{Type: "subscribed", Topic: topic, Replayed: &count}) != nil {
+		if c.send("", serverMessage{Type: "subscribed", Topic: topic, Replayed: &count}) != nil {
 			return
 		}
 		s.finishReplay(replayed)
@@ -218,7 +218,7 @@ func (c *connection) unsubscribe(topic string) {
 	c.mu.Unlock()
 }
 
-func (c *connection) send(key string, msg outbound) error {
+func (c *connection) send(key string, msg serverMessage) error {
 	f, err := encode(msg)
 	if err != nil {
 		return err
@@ -234,7 +234,7 @@ func (c *connection) sendFrame(key string, f frame) error {
 	}
 
 	if err != nil {
-		c.stop(CloseSendQueueFull, "send queue is full")
+		c.close(CloseSendQueueFull, "send queue is full")
 		return err
 	}
 
@@ -285,8 +285,8 @@ func (c *connection) watch() {
 	authExpiry := time.NewTimer(time.Until(c.authExpiresAt))
 	defer authExpiry.Stop()
 
-	tooOld := time.NewTimer(c.maxAge)
-	defer tooOld.Stop()
+	maxAgeReached := time.NewTimer(c.maxAge)
+	defer maxAgeReached.Stop()
 
 	for {
 		select {
@@ -294,12 +294,12 @@ func (c *connection) watch() {
 			return
 		case <-heartbeat.C:
 			if time.Since(time.Unix(0, c.lastSeen.Load())) > 2*interval {
-				c.stop(CloseHeartbeatMissed, "no ping from the client")
+				c.close(CloseHeartbeatMissed, "no ping from the client")
 			}
 		case <-authExpiry.C:
-			c.stop(CloseAuthExpired, "auth expired")
-		case <-tooOld.C:
-			c.stop(CloseTooOld, "connection is too old")
+			c.close(CloseAuthExpired, "auth expired")
+		case <-maxAgeReached.C:
+			c.close(CloseMaxAge, "connection reached its maximum age")
 		}
 	}
 }

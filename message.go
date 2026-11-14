@@ -5,14 +5,14 @@ import (
 	"time"
 )
 
-type inbound struct {
+type clientMessage struct {
 	Type  string  `json:"type"`
 	ID    int64   `json:"id"`
 	Topic string  `json:"topic"`
 	After *string `json:"after"`
 }
 
-type outbound struct {
+type serverMessage struct {
 	Type          string          `json:"type"`
 	ID            int64           `json:"id,omitempty"`
 	Topic         string          `json:"topic,omitempty"`
@@ -28,8 +28,8 @@ type outbound struct {
 	createdAt time.Time
 }
 
-func eventMessage(e Event) outbound {
-	return outbound{
+func eventMessage(e Event) serverMessage {
+	return serverMessage{
 		Type:      "event",
 		Topic:     e.Topic,
 		Position:  e.Position,
@@ -44,7 +44,7 @@ type frame struct {
 	createdAt time.Time
 }
 
-func encode(msg outbound) (frame, error) {
+func encode(msg serverMessage) (frame, error) {
 	data, err := json.Marshal(msg)
 
 	return frame{data: data, createdAt: msg.createdAt}, err

@@ -50,13 +50,13 @@ type Settings struct {
 	AuthTTL           time.Duration
 	MaxAge            time.Duration
 	SendQueueSize     int
-	ReplayLimit       int
-	// RecentEvents is the number of published events, over all topics, that the server keeps in memory for replays. 0 turns the memory off.
-	RecentEvents         int
+	MaxReplayEvents   int
+	// MaxRecentEvents is the number of published events, over all topics, that the server keeps for replays. 0 keeps none.
+	MaxRecentEvents      int
 	MaxConcurrentReplays int
 	ReplayTimeout        time.Duration
 	WriteTimeout         time.Duration
-	ReadLimit            int64
+	MaxMessageBytes      int64
 	MessagesPerSecond    float64
 	MessageBurst         int
 	// MaxConnections is the most sockets that SocketHandler keeps open at the same time. 0 turns the limit off.
@@ -76,12 +76,12 @@ func DefaultSettings() Settings {
 		AuthTTL:              15 * time.Minute,
 		MaxAge:               30 * time.Minute,
 		SendQueueSize:        256,
-		ReplayLimit:          200,
-		RecentEvents:         10_000,
+		MaxReplayEvents:      200,
+		MaxRecentEvents:      10_000,
 		MaxConcurrentReplays: 8,
 		ReplayTimeout:        5 * time.Second,
 		WriteTimeout:         10 * time.Second,
-		ReadLimit:            4096,
+		MaxMessageBytes:      4096,
 		MessagesPerSecond:    10,
 		MessageBurst:         20,
 		MaxConnections:       10_000,
@@ -99,11 +99,11 @@ func (s Settings) check() error {
 		{"AuthTTL", float64(s.AuthTTL)},
 		{"MaxAge", float64(s.MaxAge)},
 		{"SendQueueSize", float64(s.SendQueueSize)},
-		{"ReplayLimit", float64(s.ReplayLimit)},
+		{"MaxReplayEvents", float64(s.MaxReplayEvents)},
 		{"MaxConcurrentReplays", float64(s.MaxConcurrentReplays)},
 		{"ReplayTimeout", float64(s.ReplayTimeout)},
 		{"WriteTimeout", float64(s.WriteTimeout)},
-		{"ReadLimit", float64(s.ReadLimit)},
+		{"MaxMessageBytes", float64(s.MaxMessageBytes)},
 		{"MessagesPerSecond", s.MessagesPerSecond},
 		{"MessageBurst", float64(s.MessageBurst)},
 	}
@@ -115,18 +115,18 @@ func (s Settings) check() error {
 		}
 	}
 
-	if s.RecentEvents < 0 {
-		problems = append(problems, errors.New("RecentEvents must not be less than 0"))
+	if s.MaxRecentEvents < 0 {
+		problems = append(problems, errors.New("MaxRecentEvents must not be less than 0"))
 	}
 
 	if s.MaxConnections < 0 {
 		problems = append(problems, errors.New("MaxConnections must not be less than 0"))
 	}
 
-	if s.ReplayLimit >= s.SendQueueSize {
+	if s.MaxReplayEvents >= s.SendQueueSize {
 		problems = append(problems, fmt.Errorf(
-			"the replay limit (%d) must be smaller than the send queue (%d): a replay goes into the send queue at once",
-			s.ReplayLimit, s.SendQueueSize))
+			"MaxReplayEvents (%d) must be smaller than SendQueueSize (%d): a replay goes into the send queue at once",
+			s.MaxReplayEvents, s.SendQueueSize))
 	}
 
 	return errors.Join(problems...)
@@ -139,9 +139,9 @@ type Server struct {
 	metrics  *metrics
 	logger   *slog.Logger
 
-	recent      *recentEvents
-	replaySlots chan struct{}
-	admitted    atomic.Int64
+	recentEvents *recentEvents
+	replaySlots  chan struct{}
+	admitted     atomic.Int64
 
 	draining atomic.Bool
 
@@ -156,15 +156,15 @@ func NewServer(history History, access Access, settings Settings, logger *slog.L
 	}
 
 	s := &Server{
-		history:     history,
-		access:      access,
-		settings:    settings,
-		metrics:     newMetrics(),
-		logger:      logger,
-		recent:      newRecentEvents(settings.RecentEvents, settings.ReplayLimit),
-		replaySlots: make(chan struct{}, settings.MaxConcurrentReplays),
-		connections: make(map[*connection]struct{}),
-		topics:      make(map[string]map[*connection]struct{}),
+		history:      history,
+		access:       access,
+		settings:     settings,
+		metrics:      newMetrics(),
+		logger:       logger,
+		recentEvents: newRecentEvents(settings.MaxRecentEvents, settings.MaxReplayEvents),
+		replaySlots:  make(chan struct{}, settings.MaxConcurrentReplays),
+		connections:  make(map[*connection]struct{}),
+		topics:       make(map[string]map[*connection]struct{}),
 	}
 
 	s.metrics.track("connections_open", func() any { return s.OpenConnections() })
@@ -178,7 +178,7 @@ func (s *Server) Metrics() expvar.Var {
 }
 
 func (s *Server) serve(ctx context.Context, ws *websocket.Conn, client client) {
-	ws.SetReadLimit(s.settings.ReadLimit)
+	ws.SetReadLimit(s.settings.MaxMessageBytes)
 
 	authExpiresAt := time.Now().Add(s.settings.AuthTTL)
 	if !client.auth.ExpiresAt.IsZero() && client.auth.ExpiresAt.Before(authExpiresAt) {
@@ -279,8 +279,8 @@ func (s *Server) Publish(e Event) {
 		return
 	}
 
-	// the memory gets the event before the subscribers do: a subscription that joins between the two then finds it in the replay
-	s.recent.add(d)
+	// the recent events get the event before the subscribers do: a subscription that joins between the two then finds it in the replay
+	s.recentEvents.add(d)
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -292,12 +292,12 @@ func (s *Server) Publish(e Event) {
 
 // replay returns errReplayBusy when no History slot is free before the replay timeout.
 func (s *Server) replay(ctx context.Context, topic, after string) ([]delivery, error) {
-	recent, err := s.recent.after(topic, after)
+	recent, err := s.recentEvents.after(topic, after)
 	if err == nil {
-		s.metrics.replayedFromMemory(len(recent))
+		s.metrics.replayedFromRecentEvents(len(recent))
 		return recent, nil
 	}
-	if !errors.Is(err, errNotInMemory) {
+	if !errors.Is(err, errNotInRecentEvents) {
 		return nil, err
 	}
 
@@ -311,7 +311,7 @@ func (s *Server) replay(ctx context.Context, topic, after string) ([]delivery, e
 		return nil, errReplayBusy
 	}
 
-	events, err := s.history.EventsAfter(ctx, topic, after, s.settings.ReplayLimit)
+	events, err := s.history.EventsAfter(ctx, topic, after, s.settings.MaxReplayEvents)
 	if err != nil {
 		return nil, err
 	}
@@ -368,7 +368,7 @@ func (s *Server) closeAll(ctx context.Context, code websocket.StatusCode, reason
 
 	for batch := range slices.Chunk(connections, size) {
 		for _, c := range batch {
-			c.stop(code, reason)
+			c.close(code, reason)
 		}
 
 		select {
