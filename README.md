@@ -1,0 +1,210 @@
+# push
+
+`push` sends events from a Go server to browsers over WebSockets. It handles the failures of long connections:
+
+- connections that die with no close frame
+- events that a client misses while it reconnects
+- clients that read slowly
+- auth that expires on an open connection
+- deploys that close every connection of an instance
+- clients that send too much
+
+A project gives the package its event store, its access rules and its ticket store. The package does the rest.
+
+## How the Package Fits Into a Service
+
+```mermaid
+flowchart TB
+    browser["Browser client<br/>follows the protocol"]
+    lb["Load balancer"]
+    subgraph instance["Each instance of your service"]
+        subgraph library["push package"]
+            ticketHandler["TicketHandler"]
+            socketHandler["SocketHandler"]
+            healthHandler["HealthHandler and Drain"]
+            hub["Hub<br/>topics, connections, send queues"]
+        end
+        snapshot["Snapshot endpoint<br/>state and position"]
+        authenticate["authenticate<br/>your session or token"]
+        tickets["TicketStore"]
+        access["Access"]
+        history["History"]
+        source["Source"]
+    end
+    store["Your database<br/>events and tickets"]
+
+    browser --> lb
+    lb -->|1. GET snapshot| snapshot
+    lb -->|2. POST ticket| ticketHandler
+    lb -->|3. WebSocket for the events| socketHandler
+    lb -->|health check| healthHandler
+    ticketHandler --> authenticate
+    ticketHandler -->|Issue| tickets
+    socketHandler -->|Redeem| tickets
+    socketHandler --> hub
+    hub -->|CanSubscribe| access
+    hub -->|EventsAfter| history
+    source -->|Publish| hub
+    snapshot --> store
+    history --> store
+    tickets --> store
+    store -->|new events| source
+
+    classDef lib fill:#dbeafe,stroke:#1d4ed8,color:#111827
+    classDef yours fill:#fef3c7,stroke:#b45309,color:#111827
+    class ticketHandler,socketHandler,healthHandler,hub lib
+    class snapshot,authenticate,tickets,access,history,source yours
+```
+
+The blue boxes come from the package. The yellow boxes are the code of your service.
+
+1. The client loads the state of a topic, and the position of the last event in that state, from your snapshot endpoint.
+2. The client gets a one-time ticket. `TicketHandler` asks your `authenticate` function who the user is, and your `TicketStore` keeps the ticket.
+3. The client opens the WebSocket with the ticket and subscribes with the position. The hub checks the topic with your `Access`, and replays the missed events from your `History`.
+4. Your source reads each new event from the database and calls `hub.Publish`. The hub sends it to every subscriber of its topic, on this instance.
+
+Each instance runs its own hub, and each source reads every event. So an event reaches the subscribers on every instance, and the load balancer needs no sticky sessions. The load balancer reads the health check, which fails when a drain starts.
+
+## What a Project Implements
+
+| Part | Job |
+| --- | --- |
+| `History` | Returns the events of a topic after a position, with a limit. Returns `ErrReplayUnavailable` when it cannot return all of them |
+| `Access` | Says whether a user can subscribe to a topic |
+| `TicketStore` | Issues and redeems one-time tickets. With more than one instance, all instances must share the store. `MemoryTicketStore` suits tests and one instance |
+| A source | Calls `hub.Publish` for each new event, in position order, with no gap |
+| A snapshot endpoint | Returns the state of a topic and the position of the last event in that state |
+
+## Use
+
+```go
+hub, err := push.NewHub(history, access, push.DefaultSettings(), logger)
+if err != nil {
+	return err
+}
+
+mux.Handle("POST /api/push/tickets", hub.TicketHandler(tickets, authenticate))
+mux.Handle("GET /api/ws", hub.SocketHandler(tickets, push.SocketOptions{}))
+mux.Handle("GET /healthz", hub.HealthHandler())
+expvar.Publish("push", hub.Metrics())
+
+go source.Run(ctx, hub.Publish)
+
+// on SIGTERM
+hub.Drain(ctx)
+httpServer.Shutdown(ctx)
+```
+
+- `authenticate` is a `func(*http.Request) (push.Auth, bool)`. It returns the user of the request and the end of their auth, for example the expiry of the session.
+- `http.Server.Shutdown` does not wait for WebSockets, so call `Drain` first.
+- `Serve` opens no socket itself. A project with its own handshake can call it with a socket that it accepted.
+
+## Events
+
+```go
+type Event struct {
+	Topic     string
+	Key       string
+	Position  string
+	CreatedAt time.Time
+	Data      json.RawMessage
+}
+```
+
+| Field | Rule |
+| --- | --- |
+| `Topic` | The name of the stream that a client subscribes to, for example `account-123` |
+| `Position` | Must sort as text in the order of the events of its topic. The server and the client compare positions as text. Pad numbers to a fixed width, for example a transaction ID and a sequence of 20 digits each |
+| `Key` | In the send queue of a slow client, a new message replaces the older message with the same key. Set a key only when each message holds the full state of an entity. Leave it empty for events that hold a change, such as `MoneyDeposited`: then a slow client gets every event or a `4002` close |
+| `CreatedAt` | The time of the change. The push latency metric counts from it |
+| `Data` | The JSON that the client gets |
+
+A source must not skip an event. With Postgres, read only the events of finished transactions: the events below `pg_snapshot_xmin(pg_current_snapshot())`. A transaction that commits late can otherwise add an event below a position that the source has passed.
+
+## Protocol
+
+All messages are JSON text frames.
+
+From the client:
+
+| Message | Purpose |
+| --- | --- |
+| `{"type":"ping","id":7}` | Heartbeat. The server answers with a `pong` that has the same `id` |
+| `{"type":"subscribe","topic":"account-123","after":"..."}` | Send the events after the position, then the live events. `after` is necessary |
+| `{"type":"unsubscribe","topic":"account-123"}` | Stop the events of the topic |
+
+From the server:
+
+| Message | Purpose |
+| --- | --- |
+| `{"type":"welcome","instance":"a","connection":"...","heartbeat_ms":25000,"auth_expires_at":"..."}` | The first message of each connection |
+| `{"type":"pong","id":7}` | The answer to a `ping` |
+| `{"type":"subscribed","topic":"account-123","replayed":3}` | The replayed events and then the live events follow |
+| `{"type":"event","topic":"account-123","position":"...","data":{...}}` | One event |
+| `{"type":"resync","topic":"account-123"}` | The server cannot replay the gap. Load a snapshot and subscribe again |
+| `{"type":"error","topic":"account-123","code":"forbidden"}` | Codes: `forbidden`, `missing_after`, `replay_failed`, `bad_message`, `unknown_type` |
+
+The socket URL takes these query parameters: `ticket` (necessary), `reconnect=1` on a reconnect, for the metrics, and `slow=1` when `SocketOptions.SlowWriteDelay` allows slow mode.
+
+Close codes:
+
+| Code | Reason | What the client must do |
+| --- | --- | --- |
+| `1008` | Too many messages from the client | Reconnect with backoff |
+| `1009` | A client message is larger than `ReadLimit` | Reconnect with backoff |
+| `1012` | The instance drains | Wait a random time of up to a few seconds, then reconnect |
+| `4000` | The connection reached its maximum age | Wait a random time of up to 1 s, then reconnect |
+| `4001` | The auth expired | Get a new ticket and reconnect at once. Stop when the ticket request returns 401 |
+| `4002` | The send queue is full | Reconnect with backoff |
+| `4003` | No message from the client for two heartbeat intervals | Reconnect with backoff |
+
+## What a Browser Client Must Do
+
+- Get a ticket from the ticket endpoint before each connect, and put it in the socket URL.
+- Send a `ping` every `heartbeat_ms`. When a ping has no `pong` by the next ping, drop the socket and reconnect. The browser cannot see protocol ping frames, so the ping must be a message.
+- Reconnect with exponential backoff and full jitter, with a maximum delay of about 30 s. Use the delays of the close code table.
+- Reconnect at once on the `online` event, and when the tab becomes visible.
+- Load the snapshot of a topic, then subscribe with `after` set to the position of the snapshot.
+- Keep a cursor for each topic: the position of the last event. Ignore an event whose position is not after the cursor. Subscribe with the cursor after each reconnect.
+- On `resync`, load a new snapshot and subscribe again.
+
+## Settings
+
+`DefaultSettings` gives values for production. `NewHub` refuses settings that cannot work.
+
+| Field | Default | Purpose |
+| --- | --- | --- |
+| `Instance` | empty | The name in the `welcome` message and in the logs |
+| `HeartbeatInterval` | 25 s | The client ping interval. The server closes a connection with no message for two intervals |
+| `AuthTTL` | 15 min | The longest auth of one connection. A shorter `Auth.ExpiresAt` wins |
+| `MaxAge` | 30 min | The age at which a connection closes, minus a random value of up to 20 % |
+| `SendQueueSize` | 256 | The messages that can wait for one connection |
+| `ReplayLimit` | 200 | The largest replay. A larger gap gets `resync` |
+| `WriteTimeout` | 10 s | The longest time for one write to a socket |
+| `ReadLimit` | 4096 | The largest client message, in bytes |
+| `MessagesPerSecond`, `MessageBurst` | 10, 20 | The rate limit for client messages |
+| `DrainDelay` | 5 s | The wait between the failed health check and the first close |
+| `DrainPeriod` | 10 s | The time over which a drain closes all connections |
+
+Rules for the settings:
+
+| Rule | Why |
+| --- | --- |
+| `ReplayLimit` must be smaller than `SendQueueSize` | A replay goes into the send queue at once. `NewHub` checks this rule |
+| `ReplayLimit` must be larger than the events of one topic during one snapshot load | Otherwise a client that loads a snapshot is behind again before it subscribes, and gets `resync` again and again |
+| `HeartbeatInterval` must be shorter than the shortest idle timeout on the path | A proxy closes a quiet connection. AWS ALB and nginx use 60 s by default |
+| `DrainDelay` must be longer than the time in which the load balancer sees a failed health check | Otherwise new connections arrive while the instance closes the old ones |
+
+## Metrics
+
+`hub.Metrics()` returns an `expvar.Var` with these values:
+
+| Value | What it counts |
+| --- | --- |
+| `connections_open` | Open connections now |
+| `connections_opened`, `reconnects` | All connections since the start, and the ones with `reconnect=1` |
+| `connections_closed` | Closes by cause, for example `server_4002`, `client_1001`, `write_failed` |
+| `messages_sent`, `messages_replaced` | Messages written to sockets, and messages that a newer message with the same key replaced |
+| `events_replayed`, `resyncs` | Events in replays, and `resync` answers |
+| `push_latency` | Messages by the time from `CreatedAt` to the socket write |
+| `send_queue_longest` | The longest send queue now |
