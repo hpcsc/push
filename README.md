@@ -13,7 +13,7 @@ A project gives the module its event store, its access rules and its ticket stor
 
 | Package | Contents |
 | --- | --- |
-| `github.com/hpcsc/push` | The hub, its settings, and the interfaces that a project implements |
+| `github.com/hpcsc/push` | The push server, its settings, and the interfaces that a project implements |
 | `github.com/hpcsc/push/ticket` | One-time tickets for the WebSocket handshake: `ticket.Store`, the ticket endpoint, and the `Redeemer` for the socket handler |
 | `github.com/hpcsc/push/ticket/store` | `store.NewMemory`, a `ticket.Store` for tests and for one instance |
 
@@ -29,7 +29,7 @@ flowchart TB
             redeemer["ticket.Redeemer"]
             socketHandler["SocketHandler"]
             healthHandler["HealthHandler and Drain"]
-            hub["Hub<br/>topics, connections, send queues"]
+            server["Server<br/>topics, connections, send queues"]
         end
         snapshot["Snapshot endpoint<br/>state and position"]
         authenticate["authenticate<br/>your session or token"]
@@ -49,10 +49,10 @@ flowchart TB
     ticketHandler -->|Issue| tickets
     socketHandler --> redeemer
     redeemer -->|Redeem| tickets
-    socketHandler --> hub
-    hub -->|CanSubscribe| access
-    hub -->|EventsAfter| history
-    source -->|Publish| hub
+    socketHandler --> server
+    server -->|CanSubscribe| access
+    server -->|EventsAfter| history
+    source -->|Publish| server
     snapshot --> store
     history --> store
     tickets --> store
@@ -60,7 +60,7 @@ flowchart TB
 
     classDef lib fill:#dbeafe,stroke:#1d4ed8,color:#111827
     classDef yours fill:#fef3c7,stroke:#b45309,color:#111827
-    class ticketHandler,redeemer,socketHandler,healthHandler,hub lib
+    class ticketHandler,redeemer,socketHandler,healthHandler,server lib
     class snapshot,authenticate,tickets,access,history,source yours
 ```
 
@@ -68,10 +68,10 @@ The blue boxes come from the module. The yellow boxes are the code of your servi
 
 1. The client loads the state of a topic, and the position of the last event in that state, from your snapshot endpoint.
 2. The client gets a one-time ticket. `ticket.Handler` asks your `authenticate` function who the user is, and your `ticket.Store` keeps the ticket.
-3. The client opens the WebSocket with the ticket and subscribes with the position. `ticket.Redeemer` redeems the ticket for the socket handler. The hub checks the topic with your `Access`, and replays the missed events from your `History`.
-4. Your source reads each new event from the database and calls `hub.Publish`. The hub sends it to every subscriber of its topic, on this instance.
+3. The client opens the WebSocket with the ticket and subscribes with the position. `ticket.Redeemer` redeems the ticket for the socket handler. The server checks the topic with your `Access`, and replays the missed events from your `History`.
+4. Your source reads each new event from the database and calls `server.Publish`. The server sends it to every subscriber of its topic, on this instance.
 
-Each instance runs its own hub, and each source reads every event. So an event reaches the subscribers on every instance, and the load balancer needs no sticky sessions. The load balancer reads the health check, which fails when a drain starts.
+Each instance runs its own push server, and each source reads every event. So an event reaches the subscribers on every instance, and the load balancer needs no sticky sessions. The load balancer reads the health check, which fails when a drain starts.
 
 ## What a Project Implements
 
@@ -80,26 +80,26 @@ Each instance runs its own hub, and each source reads every event. So an event r
 | `History` | Returns the events of a topic after a position, with a limit. Returns `ErrReplayUnavailable` when it cannot return all of them |
 | `Access` | Says whether a user can subscribe to a topic |
 | `ticket.Store` | Issues and redeems one-time tickets. With more than one instance, all instances must share the store. `store.NewMemory` suits tests and one instance |
-| A source | Calls `hub.Publish` for each new event, in position order, with no gap |
+| A source | Calls `server.Publish` for each new event, in position order, with no gap |
 | A snapshot endpoint | Returns the state of a topic and the position of the last event in that state |
 
 ## Use
 
 ```go
-hub, err := push.NewHub(history, access, push.DefaultSettings(), logger)
+server, err := push.NewServer(history, access, push.DefaultSettings(), logger)
 if err != nil {
 	return err
 }
 
 mux.Handle("POST /api/push/tickets", ticket.Handler(tickets, authenticate, logger))
-mux.Handle("GET /api/ws", hub.SocketHandler(ticket.Redeemer(tickets)))
-mux.Handle("GET /healthz", hub.HealthHandler())
-expvar.Publish("push", hub.Metrics())
+mux.Handle("GET /api/ws", server.SocketHandler(ticket.Redeemer(tickets)))
+mux.Handle("GET /healthz", server.HealthHandler())
+expvar.Publish("push", server.Metrics())
 
-go source.Run(ctx, hub.Publish)
+go source.Run(ctx, server.Publish)
 
 // on SIGTERM
-hub.Drain(ctx)
+server.Drain(ctx)
 httpServer.Shutdown(ctx)
 ```
 
@@ -140,7 +140,7 @@ A replay reads memory first, and reads `History` only when memory cannot answer:
 | Memory dropped an event of the topic after the cursor | `resync`. Memory still holds `ReplayLimit` events after the dropped one, so the gap is too large for any replay |
 | Memory holds no event of the topic, or its oldest event is after the cursor | A `History` call. At most `MaxConcurrentReplays` calls run at the same time on one instance |
 
-Memory holds the events that the hub published since the instance started: at most `ReplayLimit` for each topic, and `RecentEvents` over all topics. It trusts the source: each topic must get every one of its events, in position order. After a deploy, most clients reconnect within seconds, so most of their replays come from memory.
+Memory holds the events that the server published since the instance started: at most `ReplayLimit` for each topic, and `RecentEvents` over all topics. It trusts the source: each topic must get every one of its events, in position order. After a deploy, most clients reconnect within seconds, so most of their replays come from memory.
 
 A replay that waits longer than `ReplayTimeout` for a free `History` slot closes the connection with `1013`. The client then reconnects with backoff. So the replays of a reconnect storm wait in a queue, and the database gets at most `MaxConcurrentReplays` calls at the same time.
 
@@ -195,7 +195,7 @@ Close codes:
 
 ## Settings
 
-`DefaultSettings` gives values for production. `NewHub` refuses settings that cannot work.
+`DefaultSettings` gives values for production. `NewServer` refuses settings that cannot work.
 
 | Field | Default | Purpose |
 | --- | --- | --- |
@@ -221,7 +221,7 @@ Rules for the settings:
 
 | Rule | Why |
 | --- | --- |
-| `ReplayLimit` must be smaller than `SendQueueSize` | A replay goes into the send queue at once. `NewHub` checks this rule |
+| `ReplayLimit` must be smaller than `SendQueueSize` | A replay goes into the send queue at once. `NewServer` checks this rule |
 | `ReplayLimit` must be larger than the events of one topic during one snapshot load | Otherwise a client that loads a snapshot is behind again before it subscribes, and gets `resync` again and again |
 | `HeartbeatInterval` must be shorter than the shortest idle timeout on the path | A proxy closes a quiet connection. AWS ALB and nginx use 60 s by default |
 | `MaxConnections` times the memory of one connection must fit in the instance | A load test measured about 40 KB for each idle connection. Measure it with your own events |
@@ -230,7 +230,7 @@ Rules for the settings:
 
 ## Metrics
 
-`hub.Metrics()` returns an `expvar.Var` with these values:
+`server.Metrics()` returns an `expvar.Var` with these values:
 
 | Value | What it counts |
 | --- | --- |

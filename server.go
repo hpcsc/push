@@ -51,7 +51,7 @@ type Settings struct {
 	MaxAge            time.Duration
 	SendQueueSize     int
 	ReplayLimit       int
-	// RecentEvents is the number of published events, over all topics, that the hub keeps in memory for replays. 0 turns the memory off.
+	// RecentEvents is the number of published events, over all topics, that the server keeps in memory for replays. 0 turns the memory off.
 	RecentEvents         int
 	MaxConcurrentReplays int
 	ReplayTimeout        time.Duration
@@ -132,7 +132,7 @@ func (s Settings) check() error {
 	return errors.Join(problems...)
 }
 
-type Hub struct {
+type Server struct {
 	history  History
 	access   Access
 	settings Settings
@@ -150,12 +150,12 @@ type Hub struct {
 	topics      map[string]map[*connection]struct{}
 }
 
-func NewHub(history History, access Access, settings Settings, logger *slog.Logger) (*Hub, error) {
+func NewServer(history History, access Access, settings Settings, logger *slog.Logger) (*Server, error) {
 	if err := settings.check(); err != nil {
 		return nil, err
 	}
 
-	h := &Hub{
+	s := &Server{
 		history:     history,
 		access:      access,
 		settings:    settings,
@@ -167,50 +167,50 @@ func NewHub(history History, access Access, settings Settings, logger *slog.Logg
 		topics:      make(map[string]map[*connection]struct{}),
 	}
 
-	h.metrics.track("connections_open", func() any { return h.Len() })
-	h.metrics.track("send_queue_longest", func() any { return h.longestSendQueue() })
+	s.metrics.track("connections_open", func() any { return s.OpenConnections() })
+	s.metrics.track("send_queue_longest", func() any { return s.longestSendQueue() })
 
-	return h, nil
+	return s, nil
 }
 
-func (h *Hub) Metrics() expvar.Var {
-	return h.metrics
+func (s *Server) Metrics() expvar.Var {
+	return s.metrics
 }
 
-func (h *Hub) serve(ctx context.Context, ws *websocket.Conn, client client) {
-	ws.SetReadLimit(h.settings.ReadLimit)
+func (s *Server) serve(ctx context.Context, ws *websocket.Conn, client client) {
+	ws.SetReadLimit(s.settings.ReadLimit)
 
-	authExpiresAt := time.Now().Add(h.settings.AuthTTL)
+	authExpiresAt := time.Now().Add(s.settings.AuthTTL)
 	if !client.auth.ExpiresAt.IsZero() && client.auth.ExpiresAt.Before(authExpiresAt) {
 		authExpiresAt = client.auth.ExpiresAt
 	}
 
-	c := newConnection(ctx, h, ws, client, authExpiresAt)
-	h.add(c)
-	defer h.remove(c)
+	c := newConnection(ctx, s, ws, client, authExpiresAt)
+	s.add(c)
+	defer s.remove(c)
 
-	h.metrics.connectionOpened(client.reconnect)
-	h.logger.Info("connection opened", "connection", c.id, "user", client.auth.User, "reconnect", client.reconnect)
+	s.metrics.connectionOpened(client.reconnect)
+	s.logger.Info("connection opened", "connection", c.id, "user", client.auth.User, "reconnect", client.reconnect)
 
 	c.run()
 }
 
 // SocketHandler opens a WebSocket for a request that authenticate accepts, and serves it until it closes.
 // authenticate returns ErrUnauthenticated for a request without valid credentials.
-func (h *Hub) SocketHandler(authenticate func(*http.Request) (Auth, error)) http.Handler {
+func (s *Server) SocketHandler(authenticate func(*http.Request) (Auth, error)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if h.Draining() {
+		if s.Draining() {
 			http.Error(w, "this instance is draining", http.StatusServiceUnavailable)
 			return
 		}
 
 		// the check comes before authenticate, so that a refused client keeps a one-time credential, such as a ticket, for another instance
-		if !h.admit() {
-			h.metrics.connectionRefused()
+		if !s.admit() {
+			s.metrics.connectionRefused()
 			http.Error(w, "this instance is full", http.StatusServiceUnavailable)
 			return
 		}
-		defer h.admitted.Add(-1)
+		defer s.admitted.Add(-1)
 
 		auth, err := authenticate(r)
 		if errors.Is(err, ErrUnauthenticated) {
@@ -218,31 +218,31 @@ func (h *Hub) SocketHandler(authenticate func(*http.Request) (Auth, error)) http
 			return
 		}
 		if err != nil {
-			h.logger.Error("authenticate socket request", "error", err)
+			s.logger.Error("authenticate socket request", "error", err)
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
 		}
 
 		// Accept refuses a request whose Origin is not the host or one of the patterns, so another site cannot open a socket for the user
-		ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{OriginPatterns: h.settings.OriginPatterns})
+		ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{OriginPatterns: s.settings.OriginPatterns})
 		if err != nil {
 			return
 		}
 
 		query := r.URL.Query()
 		var writeDelay time.Duration
-		if h.settings.SlowWriteDelay > 0 && query.Get("slow") == "1" {
-			writeDelay = h.settings.SlowWriteDelay
+		if s.settings.SlowWriteDelay > 0 && query.Get("slow") == "1" {
+			writeDelay = s.settings.SlowWriteDelay
 		}
 
-		h.serve(r.Context(), ws, client{auth: auth, reconnect: query.Get("reconnect") == "1", writeDelay: writeDelay})
+		s.serve(r.Context(), ws, client{auth: auth, reconnect: query.Get("reconnect") == "1", writeDelay: writeDelay})
 	})
 }
 
 // HealthHandler answers 503 from the start of a drain, so that a load balancer sends no new connection to this instance.
-func (h *Hub) HealthHandler() http.Handler {
+func (s *Server) HealthHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		if h.Draining() {
+		if s.Draining() {
 			http.Error(w, "draining", http.StatusServiceUnavailable)
 			return
 		}
@@ -253,79 +253,79 @@ func (h *Hub) HealthHandler() http.Handler {
 
 // Drain fails the health check, waits Settings.DrainDelay, then closes the connections with 1012 in batches over
 // Settings.DrainPeriod. It returns when every connection has closed, or when ctx ends.
-func (h *Hub) Drain(ctx context.Context) {
-	h.draining.Store(true)
-	h.logger.Info("drain started", "connections", h.Len())
+func (s *Server) Drain(ctx context.Context) {
+	s.draining.Store(true)
+	s.logger.Info("drain started", "connections", s.OpenConnections())
 
 	select {
 	case <-ctx.Done():
 		return
-	case <-time.After(h.settings.DrainDelay):
+	case <-time.After(s.settings.DrainDelay):
 	}
 
-	h.closeAll(ctx, websocket.StatusServiceRestart, "server restart", h.settings.DrainPeriod)
-	h.waitClosed(ctx)
-	h.logger.Info("drain finished", "connections", h.Len())
+	s.closeAll(ctx, websocket.StatusServiceRestart, "server restart", s.settings.DrainPeriod)
+	s.waitClosed(ctx)
+	s.logger.Info("drain finished", "connections", s.OpenConnections())
 }
 
-func (h *Hub) Draining() bool {
-	return h.draining.Load()
+func (s *Server) Draining() bool {
+	return s.draining.Load()
 }
 
-func (h *Hub) Publish(e Event) {
+func (s *Server) Publish(e Event) {
 	d, err := newDelivery(e)
 	if err != nil {
-		h.logger.Error("encode event", "topic", e.Topic, "position", e.Position, "error", err)
+		s.logger.Error("encode event", "topic", e.Topic, "position", e.Position, "error", err)
 		return
 	}
 
 	// the memory gets the event before the subscribers do: a subscription that joins between the two then finds it in the replay
-	h.recent.add(d)
+	s.recent.add(d)
 
-	h.mu.RLock()
-	defer h.mu.RUnlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 
-	for c := range h.topics[e.Topic] {
+	for c := range s.topics[e.Topic] {
 		c.deliver(d)
 	}
 }
 
 // replay returns errReplayBusy when no History slot is free before the replay timeout.
-func (h *Hub) replay(ctx context.Context, topic, after string) ([]delivery, error) {
-	recent, err := h.recent.after(topic, after)
+func (s *Server) replay(ctx context.Context, topic, after string) ([]delivery, error) {
+	recent, err := s.recent.after(topic, after)
 	if err == nil {
-		h.metrics.replayedFromMemory(len(recent))
+		s.metrics.replayedFromMemory(len(recent))
 		return recent, nil
 	}
 	if !errors.Is(err, errNotInMemory) {
 		return nil, err
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, h.settings.ReplayTimeout)
+	ctx, cancel := context.WithTimeout(ctx, s.settings.ReplayTimeout)
 	defer cancel()
 
 	select {
-	case h.replaySlots <- struct{}{}:
-		defer func() { <-h.replaySlots }()
+	case s.replaySlots <- struct{}{}:
+		defer func() { <-s.replaySlots }()
 	case <-ctx.Done():
 		return nil, errReplayBusy
 	}
 
-	events, err := h.history.EventsAfter(ctx, topic, after, h.settings.ReplayLimit)
+	events, err := s.history.EventsAfter(ctx, topic, after, s.settings.ReplayLimit)
 	if err != nil {
 		return nil, err
 	}
 
-	h.metrics.replayedFromHistory(len(events))
-	return h.deliveries(events), nil
+	s.metrics.replayedFromHistory(len(events))
+	return s.deliveries(events), nil
 }
 
-func (h *Hub) deliveries(events []Event) []delivery {
+func (s *Server) deliveries(events []Event) []delivery {
 	result := make([]delivery, 0, len(events))
 	for _, e := range events {
 		d, err := newDelivery(e)
 		if err != nil {
-			h.logger.Error("encode event", "topic", e.Topic, "position", e.Position, "error", err)
+			s.logger.Error("encode event", "topic", e.Topic, "position", e.Position, "error", err)
 			continue
 		}
 		result = append(result, d)
@@ -334,30 +334,30 @@ func (h *Hub) deliveries(events []Event) []delivery {
 	return result
 }
 
-func (h *Hub) admit() bool {
+func (s *Server) admit() bool {
 	for {
-		admitted := h.admitted.Load()
-		if h.settings.MaxConnections > 0 && admitted >= int64(h.settings.MaxConnections) {
+		admitted := s.admitted.Load()
+		if s.settings.MaxConnections > 0 && admitted >= int64(s.settings.MaxConnections) {
 			return false
 		}
-		if h.admitted.CompareAndSwap(admitted, admitted+1) {
+		if s.admitted.CompareAndSwap(admitted, admitted+1) {
 			return true
 		}
 	}
 }
 
-func (h *Hub) Len() int {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
+func (s *Server) OpenConnections() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 
-	return len(h.connections)
+	return len(s.connections)
 }
 
 // closeAll closes the connections in batches over the period, so that the clients do not all reconnect at the same time.
-func (h *Hub) closeAll(ctx context.Context, code websocket.StatusCode, reason string, period time.Duration) {
-	h.mu.RLock()
-	connections := slices.Collect(maps.Keys(h.connections))
-	h.mu.RUnlock()
+func (s *Server) closeAll(ctx context.Context, code websocket.StatusCode, reason string, period time.Duration) {
+	s.mu.RLock()
+	connections := slices.Collect(maps.Keys(s.connections))
+	s.mu.RUnlock()
 
 	if len(connections) == 0 {
 		return
@@ -379,11 +379,11 @@ func (h *Hub) closeAll(ctx context.Context, code websocket.StatusCode, reason st
 	}
 }
 
-func (h *Hub) waitClosed(ctx context.Context) {
+func (s *Server) waitClosed(ctx context.Context) {
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 
-	for h.Len() > 0 {
+	for s.OpenConnections() > 0 {
 		select {
 		case <-ctx.Done():
 			return
@@ -392,56 +392,56 @@ func (h *Hub) waitClosed(ctx context.Context) {
 	}
 }
 
-func (h *Hub) longestSendQueue() int {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
+func (s *Server) longestSendQueue() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 
 	longest := 0
-	for c := range h.connections {
+	for c := range s.connections {
 		longest = max(longest, c.queue.Len())
 	}
 
 	return longest
 }
 
-func (h *Hub) add(c *connection) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+func (s *Server) add(c *connection) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-	h.connections[c] = struct{}{}
+	s.connections[c] = struct{}{}
 }
 
-func (h *Hub) remove(c *connection) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+func (s *Server) remove(c *connection) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-	delete(h.connections, c)
+	delete(s.connections, c)
 	for _, topic := range c.topics() {
-		h.leaveLocked(topic, c)
+		s.leaveLocked(topic, c)
 	}
 }
 
-func (h *Hub) join(topic string, c *connection) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+func (s *Server) join(topic string, c *connection) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-	if h.topics[topic] == nil {
-		h.topics[topic] = make(map[*connection]struct{})
+	if s.topics[topic] == nil {
+		s.topics[topic] = make(map[*connection]struct{})
 	}
-	h.topics[topic][c] = struct{}{}
+	s.topics[topic][c] = struct{}{}
 }
 
-func (h *Hub) leave(topic string, c *connection) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+func (s *Server) leave(topic string, c *connection) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-	h.leaveLocked(topic, c)
+	s.leaveLocked(topic, c)
 }
 
-// caller must hold h.mu
-func (h *Hub) leaveLocked(topic string, c *connection) {
-	delete(h.topics[topic], c)
-	if len(h.topics[topic]) == 0 {
-		delete(h.topics, topic)
+// caller must hold s.mu
+func (s *Server) leaveLocked(topic string, c *connection) {
+	delete(s.topics[topic], c)
+	if len(s.topics[topic]) == 0 {
+		delete(s.topics, topic)
 	}
 }

@@ -27,7 +27,7 @@ const (
 
 type connection struct {
 	id     string
-	hub    *Hub
+	server *Server
 	ws     *websocket.Conn
 	client client
 	maxAge time.Duration
@@ -46,13 +46,13 @@ type connection struct {
 	subscriptions map[string]*subscription
 }
 
-func newConnection(ctx context.Context, hub *Hub, ws *websocket.Conn, client client, authExpiresAt time.Time) *connection {
+func newConnection(ctx context.Context, server *Server, ws *websocket.Conn, client client, authExpiresAt time.Time) *connection {
 	ctx, cancel := context.WithCancel(ctx)
-	settings := hub.settings
+	settings := server.settings
 
 	c := &connection{
 		id:            cryptorand.Text()[:10],
-		hub:           hub,
+		server:        server,
 		ws:            ws,
 		client:        client,
 		authExpiresAt: authExpiresAt,
@@ -71,9 +71,9 @@ func newConnection(ctx context.Context, hub *Hub, ws *websocket.Conn, client cli
 func (c *connection) run() {
 	c.send("", outbound{
 		Type:          "welcome",
-		Instance:      c.hub.settings.Instance,
+		Instance:      c.server.settings.Instance,
 		Connection:    c.id,
-		HeartbeatMS:   c.hub.settings.HeartbeatInterval.Milliseconds(),
+		HeartbeatMS:   c.server.settings.HeartbeatInterval.Milliseconds(),
 		AuthExpiresAt: &c.authExpiresAt,
 	})
 
@@ -111,18 +111,18 @@ func (c *connection) topics() []string {
 
 func (c *connection) stop(code websocket.StatusCode, reason string) {
 	c.stopOnce.Do(func() {
-		c.hub.metrics.connectionClosed(fmt.Sprintf("server_%d", code))
-		c.hub.logger.Info("connection closes", "connection", c.id, "user", c.client.auth.User, "code", int(code), "reason", reason)
+		c.server.metrics.connectionClosed(fmt.Sprintf("server_%d", code))
+		c.server.logger.Info("connection closes", "connection", c.id, "user", c.client.auth.User, "code", int(code), "reason", reason)
 		c.cancel()
-		// Publish calls stop with the hub lock held, and Close can wait 10 s for the client
+		// Publish calls stop with the server lock held, and Close can wait 10 s for the client
 		go c.ws.Close(code, reason)
 	})
 }
 
 func (c *connection) end(cause string, err error) {
 	c.stopOnce.Do(func() {
-		c.hub.metrics.connectionClosed(cause)
-		c.hub.logger.Info("connection ended", "connection", c.id, "user", c.client.auth.User, "cause", cause, "error", err)
+		c.server.metrics.connectionClosed(cause)
+		c.server.logger.Info("connection ended", "connection", c.id, "user", c.client.auth.User, "cause", cause, "error", err)
 		c.cancel()
 	})
 }
@@ -175,7 +175,7 @@ func (c *connection) handle(data []byte) {
 }
 
 func (c *connection) subscribe(topic string, after string) {
-	if !c.hub.access.CanSubscribe(c.client.auth.User, topic) {
+	if !c.server.access.CanSubscribe(c.client.auth.User, topic) {
 		c.send("", outbound{Type: "error", Topic: topic, Code: "forbidden"})
 		return
 	}
@@ -187,18 +187,18 @@ func (c *connection) subscribe(topic string, after string) {
 	c.mu.Lock()
 	c.subscriptions[topic] = s
 	c.mu.Unlock()
-	c.hub.join(topic, c)
+	c.server.join(topic, c)
 
-	replayed, err := c.hub.replay(c.ctx, topic, after)
+	replayed, err := c.server.replay(c.ctx, topic, after)
 	switch {
 	case errors.Is(err, errReplayBusy):
 		c.stop(websocket.StatusTryAgainLater, "too many replays")
 	case errors.Is(err, ErrReplayUnavailable):
 		c.unsubscribe(topic)
-		c.hub.metrics.resyncSent()
+		c.server.metrics.resyncSent()
 		c.send("", outbound{Type: "resync", Topic: topic})
 	case err != nil:
-		c.hub.logger.Error("replay failed", "connection", c.id, "topic", topic, "error", err)
+		c.server.logger.Error("replay failed", "connection", c.id, "topic", topic, "error", err)
 		c.unsubscribe(topic)
 		c.send("", outbound{Type: "error", Topic: topic, Code: "replay_failed"})
 	default:
@@ -211,7 +211,7 @@ func (c *connection) subscribe(topic string, after string) {
 }
 
 func (c *connection) unsubscribe(topic string) {
-	c.hub.leave(topic, c)
+	c.server.leave(topic, c)
 
 	c.mu.Lock()
 	delete(c.subscriptions, topic)
@@ -230,7 +230,7 @@ func (c *connection) send(key string, msg outbound) error {
 func (c *connection) sendFrame(key string, f frame) error {
 	replaced, err := c.queue.Push(key, f)
 	if replaced {
-		c.hub.metrics.messageReplaced()
+		c.server.metrics.messageReplaced()
 	}
 
 	if err != nil {
@@ -265,19 +265,19 @@ func (c *connection) writeLoop() {
 }
 
 func (c *connection) write(f frame) error {
-	ctx, cancel := context.WithTimeout(context.Background(), c.hub.settings.WriteTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), c.server.settings.WriteTimeout)
 	defer cancel()
 
 	if err := c.ws.Write(ctx, websocket.MessageText, f.data); err != nil {
 		return err
 	}
 
-	c.hub.metrics.messageSent(f.createdAt)
+	c.server.metrics.messageSent(f.createdAt)
 	return nil
 }
 
 func (c *connection) watch() {
-	interval := c.hub.settings.HeartbeatInterval
+	interval := c.server.settings.HeartbeatInterval
 
 	heartbeat := time.NewTicker(interval)
 	defer heartbeat.Stop()

@@ -22,13 +22,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestHub(t *testing.T) {
+func TestServer(t *testing.T) {
 	t.Run("subscribe", func(t *testing.T) {
 		t.Run("replays the events after the cursor and then sends live events", func(t *testing.T) {
 			history := memoryHistory{events: []push.Event{
 				cardEvent("board:red", 1), cardEvent("board:red", 2), cardEvent("board:red", 3),
 			}}
-			h := startHub(t, history, testSettings(), alice())
+			h := startServer(t, history, testSettings(), alice())
 			conn := h.dial(t)
 
 			h.send(t, conn, `{"type":"subscribe","topic":"board:red","after":"0001"}`)
@@ -39,12 +39,12 @@ func TestHub(t *testing.T) {
 			require.Equal(t, position(2), h.read(t, conn).Position)
 			require.Equal(t, position(3), h.read(t, conn).Position)
 
-			h.hub.Publish(cardEvent("board:red", 4))
+			h.server.Publish(cardEvent("board:red", 4))
 			require.Equal(t, position(4), h.read(t, conn).Position)
 		})
 
 		t.Run("refuses a topic that the user cannot read", func(t *testing.T) {
-			h := startHub(t, memoryHistory{}, testSettings(), alice())
+			h := startServer(t, memoryHistory{}, testSettings(), alice())
 			conn := h.dial(t)
 
 			h.send(t, conn, `{"type":"subscribe","topic":"board:green","after":"0000"}`)
@@ -56,7 +56,7 @@ func TestHub(t *testing.T) {
 		})
 
 		t.Run("asks for a resync when the history cannot replay the gap", func(t *testing.T) {
-			h := startHub(t, memoryHistory{unavailable: true}, testSettings(), alice())
+			h := startServer(t, memoryHistory{unavailable: true}, testSettings(), alice())
 			conn := h.dial(t)
 
 			h.send(t, conn, `{"type":"subscribe","topic":"board:red","after":"0005"}`)
@@ -67,7 +67,7 @@ func TestHub(t *testing.T) {
 		})
 
 		t.Run("refuses a subscription without a cursor", func(t *testing.T) {
-			h := startHub(t, memoryHistory{}, testSettings(), alice())
+			h := startServer(t, memoryHistory{}, testSettings(), alice())
 			conn := h.dial(t)
 
 			h.send(t, conn, `{"type":"subscribe","topic":"board:red"}`)
@@ -81,25 +81,25 @@ func TestHub(t *testing.T) {
 	t.Run("publish", func(t *testing.T) {
 		t.Run("skips an event that the replay sent before", func(t *testing.T) {
 			history := memoryHistory{events: []push.Event{cardEvent("board:red", 1), cardEvent("board:red", 2)}}
-			h := startHub(t, history, testSettings(), alice())
+			h := startServer(t, history, testSettings(), alice())
 			conn := h.dial(t)
 			h.subscribe(t, conn, "board:red", position(0))
 			require.Equal(t, position(1), h.read(t, conn).Position)
 			require.Equal(t, position(2), h.read(t, conn).Position)
 
-			h.hub.Publish(cardEvent("board:red", 2))
-			h.hub.Publish(cardEvent("board:red", 3))
+			h.server.Publish(cardEvent("board:red", 2))
+			h.server.Publish(cardEvent("board:red", 3))
 
 			require.Equal(t, position(3), h.read(t, conn).Position)
 		})
 
 		t.Run("sends no event of a topic without a subscription", func(t *testing.T) {
-			h := startHub(t, memoryHistory{}, testSettings(), alice())
+			h := startServer(t, memoryHistory{}, testSettings(), alice())
 			conn := h.dial(t)
 			h.subscribe(t, conn, "board:red", position(0))
 
-			h.hub.Publish(cardEvent("board:blue", 1))
-			h.hub.Publish(cardEvent("board:red", 2))
+			h.server.Publish(cardEvent("board:blue", 1))
+			h.server.Publish(cardEvent("board:red", 2))
 
 			received := h.read(t, conn)
 			require.Equal(t, "board:red", received.Topic)
@@ -109,7 +109,7 @@ func TestHub(t *testing.T) {
 
 	t.Run("heartbeat", func(t *testing.T) {
 		t.Run("answers a ping with a pong that has the same id", func(t *testing.T) {
-			h := startHub(t, memoryHistory{}, testSettings(), alice())
+			h := startServer(t, memoryHistory{}, testSettings(), alice())
 			conn := h.dial(t)
 
 			h.send(t, conn, `{"type":"ping","id":7}`)
@@ -122,7 +122,7 @@ func TestHub(t *testing.T) {
 		t.Run("closes a silent connection with 4003", func(t *testing.T) {
 			settings := testSettings()
 			settings.HeartbeatInterval = 50 * time.Millisecond
-			h := startHub(t, memoryHistory{}, settings, alice())
+			h := startServer(t, memoryHistory{}, settings, alice())
 			conn := h.dial(t)
 
 			require.Equal(t, push.CloseHeartbeatMissed, h.readUntilClose(t, conn))
@@ -134,7 +134,7 @@ func TestHub(t *testing.T) {
 			settings := testSettings()
 			settings.MessagesPerSecond = 1
 			settings.MessageBurst = 2
-			h := startHub(t, memoryHistory{}, settings, alice())
+			h := startServer(t, memoryHistory{}, settings, alice())
 			conn := h.dial(t)
 
 			for id := range 3 {
@@ -147,7 +147,7 @@ func TestHub(t *testing.T) {
 		t.Run("closes with 1009 when a message is larger than the read limit", func(t *testing.T) {
 			settings := testSettings()
 			settings.ReadLimit = 64
-			h := startHub(t, memoryHistory{}, settings, alice())
+			h := startServer(t, memoryHistory{}, settings, alice())
 			conn := h.dial(t)
 
 			h.send(t, conn, `{"type":"ping","id":1,"padding":"`+strings.Repeat("x", 100)+`"}`)
@@ -160,16 +160,16 @@ func TestHub(t *testing.T) {
 		t.Run("closes with 4001 when the auth expires", func(t *testing.T) {
 			auth := alice()
 			auth.ExpiresAt = time.Now().Add(100 * time.Millisecond)
-			h := startHub(t, memoryHistory{}, testSettings(), auth)
+			h := startServer(t, memoryHistory{}, testSettings(), auth)
 			conn := h.dial(t)
 
 			require.Equal(t, push.CloseAuthExpired, h.readUntilClose(t, conn))
 		})
 
-		t.Run("closes with 4001 when the auth lifetime of the hub ends before the auth", func(t *testing.T) {
+		t.Run("closes with 4001 when AuthTTL ends before the auth", func(t *testing.T) {
 			settings := testSettings()
 			settings.AuthTTL = 100 * time.Millisecond
-			h := startHub(t, memoryHistory{}, settings, alice())
+			h := startServer(t, memoryHistory{}, settings, alice())
 			conn := h.dial(t)
 
 			require.Equal(t, push.CloseAuthExpired, h.readUntilClose(t, conn))
@@ -178,7 +178,7 @@ func TestHub(t *testing.T) {
 		t.Run("closes with 4000 when the connection reaches the maximum age", func(t *testing.T) {
 			settings := testSettings()
 			settings.MaxAge = 100 * time.Millisecond
-			h := startHub(t, memoryHistory{}, settings, alice())
+			h := startServer(t, memoryHistory{}, settings, alice())
 			conn := h.dial(t)
 
 			require.Equal(t, push.CloseTooOld, h.readUntilClose(t, conn))
@@ -191,12 +191,12 @@ func TestHub(t *testing.T) {
 			settings.SendQueueSize = 2
 			settings.ReplayLimit = 1
 			settings.SlowWriteDelay = 100 * time.Millisecond
-			h := startHub(t, memoryHistory{}, settings, alice())
+			h := startServer(t, memoryHistory{}, settings, alice())
 			conn := h.dialSlow(t)
 			h.subscribe(t, conn, "board:red", position(0))
 
 			for n := range 5 {
-				h.hub.Publish(cardEvent("board:red", n+1))
+				h.server.Publish(cardEvent("board:red", n+1))
 			}
 
 			require.Equal(t, push.CloseSendQueueFull, h.readUntilClose(t, conn))
@@ -205,12 +205,12 @@ func TestHub(t *testing.T) {
 		t.Run("replaces a waiting event of a card with the newer event of that card", func(t *testing.T) {
 			settings := testSettings()
 			settings.SlowWriteDelay = 100 * time.Millisecond
-			h := startHub(t, memoryHistory{}, settings, alice())
+			h := startServer(t, memoryHistory{}, settings, alice())
 			conn := h.dialSlow(t)
 			h.subscribe(t, conn, "board:red", position(0))
 
 			for n := range 5 {
-				h.hub.Publish(push.Event{Topic: "board:red", Key: "card-1", Position: position(n + 1), Data: json.RawMessage(`{}`)})
+				h.server.Publish(push.Event{Topic: "board:red", Key: "card-1", Position: position(n + 1), Data: json.RawMessage(`{}`)})
 			}
 
 			var positions []string
@@ -227,7 +227,7 @@ func TestHub(t *testing.T) {
 			settings.SendQueueSize = 64
 			settings.ReplayLimit = 64
 
-			_, err := push.NewHub(memoryHistory{}, topicAccess{}, settings, slog.New(slog.DiscardHandler))
+			_, err := push.NewServer(memoryHistory{}, topicAccess{}, settings, slog.New(slog.DiscardHandler))
 
 			require.ErrorContains(t, err, "the replay limit (64) must be smaller than the send queue (64)")
 		})
@@ -236,13 +236,13 @@ func TestHub(t *testing.T) {
 			settings := testSettings()
 			settings.HeartbeatInterval = 0
 
-			_, err := push.NewHub(memoryHistory{}, topicAccess{}, settings, slog.New(slog.DiscardHandler))
+			_, err := push.NewServer(memoryHistory{}, topicAccess{}, settings, slog.New(slog.DiscardHandler))
 
 			require.ErrorContains(t, err, "HeartbeatInterval must be more than 0")
 		})
 
 		t.Run("accepts the default settings", func(t *testing.T) {
-			_, err := push.NewHub(memoryHistory{}, topicAccess{}, push.DefaultSettings(), slog.New(slog.DiscardHandler))
+			_, err := push.NewServer(memoryHistory{}, topicAccess{}, push.DefaultSettings(), slog.New(slog.DiscardHandler))
 
 			require.NoError(t, err)
 		})
@@ -321,15 +321,15 @@ func TestHub(t *testing.T) {
 		})
 
 		t.Run("answers 500 when authenticate fails for another reason", func(t *testing.T) {
-			hub := newTestHub(t, testSettings())
-			server := httptest.NewServer(hub.SocketHandler(func(*http.Request) (push.Auth, error) {
+			server := newTestServer(t, testSettings())
+			httpServer := httptest.NewServer(server.SocketHandler(func(*http.Request) (push.Auth, error) {
 				return push.Auth{}, errors.New("the session database is down")
 			}))
-			t.Cleanup(server.Close)
+			t.Cleanup(httpServer.Close)
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 
-			_, response, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), nil)
+			_, response, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(httpServer.URL, "http"), nil)
 
 			require.Error(t, err)
 			require.Equal(t, http.StatusInternalServerError, response.StatusCode)
@@ -338,35 +338,35 @@ func TestHub(t *testing.T) {
 
 	t.Run("drain", func(t *testing.T) {
 		t.Run("closes every connection with 1012", func(t *testing.T) {
-			h := startHub(t, memoryHistory{}, testSettings(), alice())
+			h := startServer(t, memoryHistory{}, testSettings(), alice())
 			first := h.dial(t)
 			second := h.dial(t)
 
 			drained := make(chan struct{})
 			go func() {
-				h.hub.Drain(context.Background())
+				h.server.Drain(context.Background())
 				close(drained)
 			}()
 
 			require.Equal(t, websocket.StatusServiceRestart, h.readUntilClose(t, first))
 			require.Equal(t, websocket.StatusServiceRestart, h.readUntilClose(t, second))
 			<-drained
-			require.Zero(t, h.hub.Len())
+			require.Zero(t, h.server.OpenConnections())
 		})
 
 		t.Run("fails the health check", func(t *testing.T) {
-			hub := newTestHub(t, testSettings())
-			hub.Drain(context.Background())
+			server := newTestServer(t, testSettings())
+			server.Drain(context.Background())
 			recorder := httptest.NewRecorder()
 
-			hub.HealthHandler().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+			server.HealthHandler().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 
 			require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
 		})
 
 		t.Run("refuses a new socket", func(t *testing.T) {
 			s := startSocketHandler(t, testSettings())
-			s.hub.Drain(context.Background())
+			s.server.Drain(context.Background())
 
 			_, response, err := s.dial(t, s.ticket(t), nil)
 
@@ -377,10 +377,10 @@ func TestHub(t *testing.T) {
 
 	t.Run("health handler", func(t *testing.T) {
 		t.Run("answers 200 before a drain", func(t *testing.T) {
-			hub := newTestHub(t, testSettings())
+			server := newTestServer(t, testSettings())
 			recorder := httptest.NewRecorder()
 
-			hub.HealthHandler().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+			server.HealthHandler().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 
 			require.Equal(t, http.StatusOK, recorder.Code)
 		})
@@ -389,9 +389,9 @@ func TestHub(t *testing.T) {
 	t.Run("replay from memory", func(t *testing.T) {
 		t.Run("replays published events with no History call", func(t *testing.T) {
 			history := &countingHistory{}
-			h := startHub(t, history, testSettings(), alice())
+			h := startServer(t, history, testSettings(), alice())
 			for n := range 3 {
-				h.hub.Publish(cardEvent("board:red", n+1))
+				h.server.Publish(cardEvent("board:red", n+1))
 			}
 			conn := h.dial(t)
 
@@ -407,9 +407,9 @@ func TestHub(t *testing.T) {
 			history := &countingHistory{memoryHistory: memoryHistory{events: []push.Event{
 				cardEvent("board:red", 1), cardEvent("board:red", 2), cardEvent("board:red", 3),
 			}}}
-			h := startHub(t, history, testSettings(), alice())
-			h.hub.Publish(cardEvent("board:red", 2))
-			h.hub.Publish(cardEvent("board:red", 3))
+			h := startServer(t, history, testSettings(), alice())
+			h.server.Publish(cardEvent("board:red", 2))
+			h.server.Publish(cardEvent("board:red", 3))
 			conn := h.dial(t)
 
 			h.send(t, conn, `{"type":"subscribe","topic":"board:red","after":"0000"}`)
@@ -422,9 +422,9 @@ func TestHub(t *testing.T) {
 			settings := testSettings()
 			settings.ReplayLimit = 2
 			history := &countingHistory{}
-			h := startHub(t, history, settings, alice())
+			h := startServer(t, history, settings, alice())
 			for n := range 3 {
-				h.hub.Publish(cardEvent("board:red", n+1))
+				h.server.Publish(cardEvent("board:red", n+1))
 			}
 			conn := h.dial(t)
 
@@ -440,10 +440,10 @@ func TestHub(t *testing.T) {
 			history := &countingHistory{memoryHistory: memoryHistory{events: []push.Event{
 				cardEvent("board:red", 1), cardEvent("board:red", 2),
 			}}}
-			h := startHub(t, history, settings, alice())
-			h.hub.Publish(cardEvent("board:red", 1))
-			h.hub.Publish(cardEvent("board:red", 2))
-			h.hub.Publish(cardEvent("board:blue", 3))
+			h := startServer(t, history, settings, alice())
+			h.server.Publish(cardEvent("board:red", 1))
+			h.server.Publish(cardEvent("board:red", 2))
+			h.server.Publish(cardEvent("board:blue", 3))
 			conn := h.dial(t)
 
 			h.send(t, conn, `{"type":"subscribe","topic":"board:red","after":"0001"}`)
@@ -459,7 +459,7 @@ func TestHub(t *testing.T) {
 			settings.MaxConcurrentReplays = 1
 			settings.ReplayTimeout = 200 * time.Millisecond
 			history := newBlockingHistory(t)
-			h := startHub(t, history, settings, alice())
+			h := startServer(t, history, settings, alice())
 			first := h.dial(t)
 			second := h.dial(t)
 			h.send(t, first, `{"type":"subscribe","topic":"board:red","after":"0000"}`)
@@ -541,54 +541,54 @@ type received struct {
 	Code     string `json:"code"`
 }
 
-type hubHarness struct {
-	hub *push.Hub
-	url string
+type serverHarness struct {
+	server *push.Server
+	url    string
 }
 
-func newTestHub(t *testing.T, settings push.Settings) *push.Hub {
+func newTestServer(t *testing.T, settings push.Settings) *push.Server {
 	t.Helper()
 
-	return newTestHubWithHistory(t, memoryHistory{}, settings)
+	return newTestServerWithHistory(t, memoryHistory{}, settings)
 }
 
-func newTestHubWithHistory(t *testing.T, history push.History, settings push.Settings) *push.Hub {
+func newTestServerWithHistory(t *testing.T, history push.History, settings push.Settings) *push.Server {
 	t.Helper()
 
 	access := topicAccess{"alice": {"board:red", "board:blue"}}
-	hub, err := push.NewHub(history, access, settings, slog.New(slog.DiscardHandler))
+	server, err := push.NewServer(history, access, settings, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
 
-	return hub
+	return server
 }
 
-func startHub(t *testing.T, history push.History, settings push.Settings, auth push.Auth) *hubHarness {
+func startServer(t *testing.T, history push.History, settings push.Settings, auth push.Auth) *serverHarness {
 	t.Helper()
 
-	hub := newTestHubWithHistory(t, history, settings)
+	server := newTestServerWithHistory(t, history, settings)
 
-	server := httptest.NewServer(hub.SocketHandler(func(*http.Request) (push.Auth, error) {
+	httpServer := httptest.NewServer(server.SocketHandler(func(*http.Request) (push.Auth, error) {
 		return auth, nil
 	}))
-	t.Cleanup(server.Close)
+	t.Cleanup(httpServer.Close)
 
-	return &hubHarness{hub: hub, url: "ws" + strings.TrimPrefix(server.URL, "http")}
+	return &serverHarness{server: server, url: "ws" + strings.TrimPrefix(httpServer.URL, "http")}
 }
 
-func (h *hubHarness) dial(t *testing.T) *websocket.Conn {
+func (h *serverHarness) dial(t *testing.T) *websocket.Conn {
 	t.Helper()
 
 	return h.dialURL(t, h.url)
 }
 
 // dialSlow asks for slow mode, so that the server waits Settings.SlowWriteDelay before each message.
-func (h *hubHarness) dialSlow(t *testing.T) *websocket.Conn {
+func (h *serverHarness) dialSlow(t *testing.T) *websocket.Conn {
 	t.Helper()
 
 	return h.dialURL(t, h.url+"?slow=1")
 }
 
-func (h *hubHarness) dialURL(t *testing.T, url string) *websocket.Conn {
+func (h *serverHarness) dialURL(t *testing.T, url string) *websocket.Conn {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -602,14 +602,14 @@ func (h *hubHarness) dialURL(t *testing.T, url string) *websocket.Conn {
 	return conn
 }
 
-func (h *hubHarness) subscribe(t *testing.T, conn *websocket.Conn, topic string, after string) {
+func (h *serverHarness) subscribe(t *testing.T, conn *websocket.Conn, topic string, after string) {
 	t.Helper()
 
 	h.send(t, conn, `{"type":"subscribe","topic":"`+topic+`","after":"`+after+`"}`)
 	require.Equal(t, "subscribed", h.read(t, conn).Type)
 }
 
-func (h *hubHarness) send(t *testing.T, conn *websocket.Conn, message string) {
+func (h *serverHarness) send(t *testing.T, conn *websocket.Conn, message string) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -618,13 +618,13 @@ func (h *hubHarness) send(t *testing.T, conn *websocket.Conn, message string) {
 	require.NoError(t, conn.Write(ctx, websocket.MessageText, []byte(message)))
 }
 
-func (h *hubHarness) read(t *testing.T, conn *websocket.Conn) received {
+func (h *serverHarness) read(t *testing.T, conn *websocket.Conn) received {
 	t.Helper()
 
 	return readMessage(t, conn)
 }
 
-func (h *hubHarness) readUntilClose(t *testing.T, conn *websocket.Conn) websocket.StatusCode {
+func (h *serverHarness) readUntilClose(t *testing.T, conn *websocket.Conn) websocket.StatusCode {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -639,7 +639,7 @@ func (h *hubHarness) readUntilClose(t *testing.T, conn *websocket.Conn) websocke
 }
 
 type socketHarness struct {
-	hub     *push.Hub
+	server  *push.Server
 	tickets ticket.Store
 	url     string
 }
@@ -647,12 +647,12 @@ type socketHarness struct {
 func startSocketHandler(t *testing.T, settings push.Settings) *socketHarness {
 	t.Helper()
 
-	hub := newTestHub(t, settings)
+	server := newTestServer(t, settings)
 	tickets := store.NewMemory(time.Minute)
-	server := httptest.NewServer(hub.SocketHandler(ticket.Redeemer(tickets)))
-	t.Cleanup(server.Close)
+	httpServer := httptest.NewServer(server.SocketHandler(ticket.Redeemer(tickets)))
+	t.Cleanup(httpServer.Close)
 
-	return &socketHarness{hub: hub, tickets: tickets, url: "ws" + strings.TrimPrefix(server.URL, "http")}
+	return &socketHarness{server: server, tickets: tickets, url: "ws" + strings.TrimPrefix(httpServer.URL, "http")}
 }
 
 func (s *socketHarness) ticket(t *testing.T) string {
