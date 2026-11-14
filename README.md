@@ -243,3 +243,102 @@ Rules for the settings:
 | `replays_from_recent_events`, `replays_from_history` | Replays that the recent events answered, and replays that called `History` |
 | `push_latency` | Messages by the time from `CreatedAt` to the socket write |
 | `send_queue_longest` | The longest send queue now |
+
+## How the Concepts Depend on Each Other
+
+An arrow from A to B means that A uses B. A rounded box is an interface that a project implements. In the first diagram, the blue boxes come from the module, and the yellow boxes are your code.
+
+### Packages
+
+```mermaid
+flowchart TB
+    subgraph yours["Your service"]
+        source["Source"]
+        historyAdapter["History adapter"]
+        accessAdapter["Access adapter"]
+        storeAdapter["Ticket store<br/>in your database"]
+        authenticate["authenticate<br/>your session check"]
+    end
+    subgraph pushPkg["push"]
+        server["Server"]
+        settings["Settings"]
+        event["Event"]
+        history(["History"])
+        access(["Access"])
+        auth["Auth<br/>ErrUnauthenticated"]
+    end
+    subgraph ticketPkg["push/ticket"]
+        handler["Handler<br/>issues a ticket"]
+        redeemer["Redeemer<br/>authenticates a socket request"]
+        store(["Store"])
+    end
+    subgraph ticketStorePkg["push/ticket/store"]
+        memory["NewMemory"]
+    end
+    subgraph sendPkg["push/internal/send"]
+        queue["Queue"]
+    end
+
+    source -->|Publish| server
+    historyAdapter -->|implements| history
+    accessAdapter -->|implements| access
+    storeAdapter -->|implements| store
+    authenticate --> auth
+    server --> settings
+    server --> event
+    server --> history
+    server --> access
+    server --> auth
+    server -->|one for each connection| queue
+    history --> event
+    handler --> store
+    handler --> auth
+    redeemer --> store
+    redeemer --> auth
+    store --> auth
+    memory -->|implements| store
+
+    classDef lib fill:#dbeafe,stroke:#1d4ed8,color:#111827
+    classDef yours fill:#fef3c7,stroke:#b45309,color:#111827
+    class server,settings,event,history,access,auth,handler,redeemer,store,memory,queue lib
+    class source,historyAdapter,accessAdapter,storeAdapter,authenticate yours
+```
+
+Each arrow points down, and no arrow goes from `push` to `push/ticket`. `SocketHandler` takes a function that returns an `Auth`, and the project gives it `ticket.Redeemer`. So the server does not know about tickets, and a project with its own handshake gives its own function.
+
+### Inside the `push` Package
+
+```mermaid
+flowchart LR
+    server["Server<br/>connections and topics of one instance"]
+    connection["connection<br/>one socket"]
+    client["client<br/>auth, reconnect, slow mode"]
+    subscription["subscription<br/>cursor of one topic"]
+    recent["recentEvents<br/>last events of each topic"]
+    delivery["delivery<br/>an event and its frame"]
+    message["serverMessage<br/>clientMessage, frame"]
+    event["Event"]
+    history(["History"])
+    access(["Access"])
+    queue["send.Queue"]
+
+    server -->|deliver, close| connection
+    connection -->|join, leave, replay| server
+    server -->|add, after| recent
+    server -->|EventsAfter when the recent events cannot answer| history
+    server -->|one for each published event| delivery
+    connection --> client
+    connection -->|CanSubscribe| access
+    connection --> subscription
+    connection --> queue
+    connection --> message
+    subscription --> delivery
+    recent --> delivery
+    delivery --> event
+    delivery --> message
+```
+
+- `Server` and `connection` use the private fields and methods of each other, so they stay in one package.
+- `Server` encodes each published event one time, as a `delivery`. Every subscription and the recent events get the same `delivery`, so a fan-out to many connections encodes nothing again.
+- A `subscription` puts the replay and the live events of one topic in position order. Then the `connection` puts them in its send queue, and only its write loop writes to the socket.
+- `Server` and `connection` also read `Settings` and write `metrics`. These arrows are not in the diagram, because every part has them.
