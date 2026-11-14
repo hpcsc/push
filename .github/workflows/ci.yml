@@ -30,3 +30,6 @@ jobs:
 
       - name: Check the browser client
         run: task browser:check
+
+      - name: Test the browser client against the Go server
+        run: task browser:e2e

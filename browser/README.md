@@ -95,6 +95,7 @@ npm ci
 npm run typecheck
 npm test
 npm run build
+npm run test:e2e
 ```
 
-`task browser:check` in the root of the repository does the same. The package is not on the npm registry yet.
+`npm test` runs the unit tests against a fake socket. `npm run test:e2e` needs Go: it builds the test server in `e2e/server`, a push server with in-memory topics, and runs the client against it over real WebSockets. `task browser:check` and `task browser:e2e` in the root of the repository do the same. The package is not on the npm registry yet.

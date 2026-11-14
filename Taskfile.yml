@@ -49,6 +49,13 @@ tasks:
       - npm test
       - npm run build
 
+  browser:e2e:
+    desc: Run the end-to-end tests of the browser client against the Go server
+    dir: browser
+    deps: [browser:install]
+    cmds:
+      - npm run test:e2e
+
   check:
     desc: Run every check that CI runs
     cmds:
@@ -56,3 +63,4 @@ tasks:
       - task: test
       - task: vulnerabilities
       - task: browser:check
+      - task: browser:e2e
