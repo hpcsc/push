@@ -7,8 +7,11 @@ import (
 	"expvar"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -50,6 +53,9 @@ type Settings struct {
 	ReadLimit         int64
 	MessagesPerSecond float64
 	MessageBurst      int
+	// DrainDelay is the wait between the failed health check and the first close, so that the load balancer stops new connections first.
+	DrainDelay  time.Duration
+	DrainPeriod time.Duration
 }
 
 func DefaultSettings() Settings {
@@ -63,6 +69,8 @@ func DefaultSettings() Settings {
 		ReadLimit:         4096,
 		MessagesPerSecond: 10,
 		MessageBurst:      20,
+		DrainDelay:        5 * time.Second,
+		DrainPeriod:       10 * time.Second,
 	}
 }
 
@@ -111,6 +119,8 @@ type Hub struct {
 	settings Settings
 	metrics  *metrics
 	logger   *slog.Logger
+
+	draining atomic.Bool
 
 	mu          sync.RWMutex
 	connections map[*connection]struct{}
@@ -185,6 +195,11 @@ func (h *Hub) TicketHandler(store TicketStore, authenticate func(*http.Request) 
 // SocketHandler opens a WebSocket for a request with a valid ticket in its URL, and serves it until it closes.
 func (h *Hub) SocketHandler(store TicketStore, options SocketOptions) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if h.Draining() {
+			http.Error(w, "this instance is draining", http.StatusServiceUnavailable)
+			return
+		}
+
 		query := r.URL.Query()
 
 		auth, err := store.Redeem(r.Context(), query.Get("ticket"))
@@ -213,6 +228,39 @@ func (h *Hub) SocketHandler(store TicketStore, options SocketOptions) http.Handl
 	})
 }
 
+// HealthHandler answers 503 from the start of a drain, so that a load balancer sends no new connection to this instance.
+func (h *Hub) HealthHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if h.Draining() {
+			http.Error(w, "draining", http.StatusServiceUnavailable)
+			return
+		}
+
+		_, _ = w.Write([]byte("ok"))
+	})
+}
+
+// Drain fails the health check, waits Settings.DrainDelay, then closes the connections with 1012 in batches over
+// Settings.DrainPeriod. It returns when every connection has closed, or when ctx ends.
+func (h *Hub) Drain(ctx context.Context) {
+	h.draining.Store(true)
+	h.logger.Info("drain started", "connections", h.Len())
+
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(h.settings.DrainDelay):
+	}
+
+	h.closeAll(ctx, websocket.StatusServiceRestart, "server restart", h.settings.DrainPeriod)
+	h.waitClosed(ctx)
+	h.logger.Info("drain finished", "connections", h.Len())
+}
+
+func (h *Hub) Draining() bool {
+	return h.draining.Load()
+}
+
 func (h *Hub) Publish(e Event) {
 	d, err := newDelivery(e)
 	if err != nil {
@@ -233,6 +281,45 @@ func (h *Hub) Len() int {
 	defer h.mu.RUnlock()
 
 	return len(h.connections)
+}
+
+// closeAll closes the connections in batches over the period, so that the clients do not all reconnect at the same time.
+func (h *Hub) closeAll(ctx context.Context, code websocket.StatusCode, reason string, period time.Duration) {
+	h.mu.RLock()
+	connections := slices.Collect(maps.Keys(h.connections))
+	h.mu.RUnlock()
+
+	if len(connections) == 0 {
+		return
+	}
+
+	const batches = 10
+	size := (len(connections) + batches - 1) / batches
+
+	for batch := range slices.Chunk(connections, size) {
+		for _, c := range batch {
+			c.stop(code, reason)
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(period / batches):
+		}
+	}
+}
+
+func (h *Hub) waitClosed(ctx context.Context) {
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+
+	for h.Len() > 0 {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 func (h *Hub) longestSendQueue() int {

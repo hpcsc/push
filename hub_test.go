@@ -319,6 +319,56 @@ func TestHub(t *testing.T) {
 			require.Equal(t, "welcome", readMessage(t, conn).Type)
 		})
 	})
+
+	t.Run("drain", func(t *testing.T) {
+		t.Run("closes every connection with 1012", func(t *testing.T) {
+			h := startHub(t, memoryHistory{}, testSettings(), alice())
+			first := h.dial(t)
+			second := h.dial(t)
+
+			drained := make(chan struct{})
+			go func() {
+				h.hub.Drain(context.Background())
+				close(drained)
+			}()
+
+			require.Equal(t, websocket.StatusServiceRestart, h.readUntilClose(t, first))
+			require.Equal(t, websocket.StatusServiceRestart, h.readUntilClose(t, second))
+			<-drained
+			require.Zero(t, h.hub.Len())
+		})
+
+		t.Run("fails the health check", func(t *testing.T) {
+			hub := newTestHub(t, testSettings())
+			hub.Drain(context.Background())
+			recorder := httptest.NewRecorder()
+
+			hub.HealthHandler().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+
+			require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
+		})
+
+		t.Run("refuses a new socket", func(t *testing.T) {
+			s := startSocketHandler(t, push.SocketOptions{})
+			s.hub.Drain(context.Background())
+
+			_, response, err := s.dial(t, s.ticket(t), nil)
+
+			require.Error(t, err)
+			require.Equal(t, http.StatusServiceUnavailable, response.StatusCode)
+		})
+	})
+
+	t.Run("health handler", func(t *testing.T) {
+		t.Run("answers 200 before a drain", func(t *testing.T) {
+			hub := newTestHub(t, testSettings())
+			recorder := httptest.NewRecorder()
+
+			hub.HealthHandler().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+
+			require.Equal(t, http.StatusOK, recorder.Code)
+		})
+	})
 }
 
 type memoryHistory struct {
@@ -513,6 +563,8 @@ func testSettings() push.Settings {
 		ReadLimit:         4096,
 		MessagesPerSecond: 100,
 		MessageBurst:      100,
+		DrainDelay:        10 * time.Millisecond,
+		DrainPeriod:       20 * time.Millisecond,
 	}
 }
 
