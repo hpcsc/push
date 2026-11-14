@@ -30,9 +30,29 @@ tasks:
     cmds:
       - govulncheck ./...
 
+  browser:install:
+    desc: Install the dev dependencies of the browser client
+    dir: browser
+    sources:
+      - package-lock.json
+    generates:
+      - node_modules/.package-lock.json
+    cmds:
+      - npm ci --no-audit --no-fund
+
+  browser:check:
+    desc: Check the types of the browser client, run its tests, and build it
+    dir: browser
+    deps: [browser:install]
+    cmds:
+      - npm run typecheck
+      - npm test
+      - npm run build
+
   check:
     desc: Run every check that CI runs
     cmds:
       - task: lint
       - task: test
       - task: vulnerabilities
+      - task: browser:check

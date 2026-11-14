@@ -27,3 +27,6 @@ jobs:
 
       - name: Check for vulnerabilities
         run: task vulnerabilities
+
+      - name: Check the browser client
+        run: task browser:check
