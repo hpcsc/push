@@ -46,9 +46,14 @@ type connection struct {
 	subscriptions map[string]*subscription
 }
 
-func newConnection(ctx context.Context, server *Server, ws *websocket.Conn, client client, authExpiresAt time.Time) *connection {
+func newConnection(ctx context.Context, server *Server, ws *websocket.Conn, client client) *connection {
 	ctx, cancel := context.WithCancel(ctx)
 	settings := server.settings
+
+	authExpiresAt := time.Now().Add(settings.AuthTTL)
+	if !client.auth.ExpiresAt.IsZero() && client.auth.ExpiresAt.Before(authExpiresAt) {
+		authExpiresAt = client.auth.ExpiresAt
+	}
 
 	c := &connection{
 		id:            cryptorand.Text()[:10],

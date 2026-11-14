@@ -57,12 +57,7 @@ func (s *Server) Metrics() expvar.Var {
 func (s *Server) serve(ctx context.Context, ws *websocket.Conn, client client) {
 	ws.SetReadLimit(s.settings.MaxMessageBytes)
 
-	authExpiresAt := time.Now().Add(s.settings.AuthTTL)
-	if !client.auth.ExpiresAt.IsZero() && client.auth.ExpiresAt.Before(authExpiresAt) {
-		authExpiresAt = client.auth.ExpiresAt
-	}
-
-	c := newConnection(ctx, s, ws, client, authExpiresAt)
+	c := newConnection(ctx, s, ws, client)
 	s.add(c)
 	defer s.remove(c)
 

@@ -446,7 +446,7 @@ Points: [1. Get a one-time ticket](#1-get-a-one-time-ticket), [3. Welcome](#3-we
 | --- | --- | --- |
 | `AuthTTL` | 15 min | The longest auth of one socket. A shorter session expiry wins |
 
-Code: `server.go · serve`, `connection.go · watch`.
+Code: `connection.go · newConnection, watch`.
 
 #### A browser cannot send a token on the handshake
 

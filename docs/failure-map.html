@@ -628,7 +628,7 @@ const FAILURES = [
     ],
     settings: [['AuthTTL', '15 min', 'The longest auth of one socket. A shorter session expiry wins']],
     codes: [4001],
-    files: ['server.go · serve', 'connection.go · watch'],
+    files: ['connection.go · newConnection, watch'],
   },
   {
     id: 'handshake-auth', group: 'auth', short: 'No headers on handshake', steps: [1, 2],
