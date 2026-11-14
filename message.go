@@ -49,14 +49,3 @@ func encode(msg serverMessage) (frame, error) {
 
 	return frame{data: data, createdAt: msg.createdAt}, err
 }
-
-type delivery struct {
-	event Event
-	frame frame
-}
-
-func newDelivery(e Event) (delivery, error) {
-	f, err := encode(eventMessage(e))
-
-	return delivery{event: e, frame: f}, err
-}

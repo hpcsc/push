@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"expvar"
-	"fmt"
 	"log/slog"
 	"maps"
 	"net/http"
@@ -16,121 +15,7 @@ import (
 	"github.com/coder/websocket"
 )
 
-var ErrReplayUnavailable = errors.New("replay is not available")
-
 var errReplayBusy = errors.New("no free replay slot before the replay timeout")
-
-type History interface {
-	// EventsAfter returns ErrReplayUnavailable when it cannot return every event after the position.
-	EventsAfter(ctx context.Context, topic string, after string, limit int) ([]Event, error)
-}
-
-type Access interface {
-	CanSubscribe(user, topic string) bool
-}
-
-var ErrUnauthenticated = errors.New("the request has no valid credentials")
-
-// Auth is the user of a connection, and the end of the auth that opened it. A zero ExpiresAt means
-// that only Settings.AuthTTL limits the auth.
-type Auth struct {
-	User      string
-	ExpiresAt time.Time
-}
-
-type client struct {
-	auth       Auth
-	reconnect  bool
-	writeDelay time.Duration
-}
-
-type Settings struct {
-	Instance          string
-	HeartbeatInterval time.Duration
-	AuthTTL           time.Duration
-	MaxAge            time.Duration
-	SendQueueSize     int
-	MaxReplayEvents   int
-	// MaxRecentEvents is the number of published events, over all topics, that the server keeps for replays. 0 keeps none.
-	MaxRecentEvents      int
-	MaxConcurrentReplays int
-	ReplayTimeout        time.Duration
-	WriteTimeout         time.Duration
-	MaxMessageBytes      int64
-	MessagesPerSecond    float64
-	MessageBurst         int
-	// MaxConnections is the most sockets that SocketHandler keeps open at the same time. 0 turns the limit off.
-	MaxConnections int
-	// DrainDelay is the wait between the failed health check and the first close, so that the load balancer stops new connections first.
-	DrainDelay  time.Duration
-	DrainPeriod time.Duration
-	// OriginPatterns are the hosts, other than the host of the request, whose pages can open a socket.
-	OriginPatterns []string
-	// SlowWriteDelay lets a client ask for slow mode with slow=1 in the URL. Leave it 0 outside tests and demos.
-	SlowWriteDelay time.Duration
-}
-
-func DefaultSettings() Settings {
-	return Settings{
-		HeartbeatInterval:    25 * time.Second,
-		AuthTTL:              15 * time.Minute,
-		MaxAge:               30 * time.Minute,
-		SendQueueSize:        256,
-		MaxReplayEvents:      200,
-		MaxRecentEvents:      10_000,
-		MaxConcurrentReplays: 8,
-		ReplayTimeout:        5 * time.Second,
-		WriteTimeout:         10 * time.Second,
-		MaxMessageBytes:      4096,
-		MessagesPerSecond:    10,
-		MessageBurst:         20,
-		MaxConnections:       10_000,
-		DrainDelay:           5 * time.Second,
-		DrainPeriod:          10 * time.Second,
-	}
-}
-
-func (s Settings) check() error {
-	positive := []struct {
-		name  string
-		value float64
-	}{
-		{"HeartbeatInterval", float64(s.HeartbeatInterval)},
-		{"AuthTTL", float64(s.AuthTTL)},
-		{"MaxAge", float64(s.MaxAge)},
-		{"SendQueueSize", float64(s.SendQueueSize)},
-		{"MaxReplayEvents", float64(s.MaxReplayEvents)},
-		{"MaxConcurrentReplays", float64(s.MaxConcurrentReplays)},
-		{"ReplayTimeout", float64(s.ReplayTimeout)},
-		{"WriteTimeout", float64(s.WriteTimeout)},
-		{"MaxMessageBytes", float64(s.MaxMessageBytes)},
-		{"MessagesPerSecond", s.MessagesPerSecond},
-		{"MessageBurst", float64(s.MessageBurst)},
-	}
-
-	var problems []error
-	for _, setting := range positive {
-		if setting.value <= 0 {
-			problems = append(problems, fmt.Errorf("%s must be more than 0", setting.name))
-		}
-	}
-
-	if s.MaxRecentEvents < 0 {
-		problems = append(problems, errors.New("MaxRecentEvents must not be less than 0"))
-	}
-
-	if s.MaxConnections < 0 {
-		problems = append(problems, errors.New("MaxConnections must not be less than 0"))
-	}
-
-	if s.MaxReplayEvents >= s.SendQueueSize {
-		problems = append(problems, fmt.Errorf(
-			"MaxReplayEvents (%d) must be smaller than SendQueueSize (%d): a replay goes into the send queue at once",
-			s.MaxReplayEvents, s.SendQueueSize))
-	}
-
-	return errors.Join(problems...)
-}
 
 type Server struct {
 	history  History
