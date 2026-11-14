@@ -2,10 +2,12 @@ package push
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"expvar"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"sync"
 	"time"
 
@@ -96,6 +98,13 @@ func (s Settings) check() error {
 	return errors.Join(problems...)
 }
 
+type SocketOptions struct {
+	// OriginPatterns are the hosts, other than the host of the request, whose pages can open a socket.
+	OriginPatterns []string
+	// SlowWriteDelay lets a client ask for slow mode with slow=1 in the URL. Leave it 0 outside tests and demos.
+	SlowWriteDelay time.Duration
+}
+
 type Hub struct {
 	history  History
 	access   Access
@@ -150,6 +159,58 @@ func (h *Hub) Serve(ctx context.Context, ws *websocket.Conn, client Client) {
 	h.logger.Info("connection opened", "connection", c.id, "user", client.Auth.User, "reconnect", client.Reconnect)
 
 	c.run()
+}
+
+// TicketHandler answers {"ticket": "..."} when authenticate accepts the request.
+func (h *Hub) TicketHandler(store TicketStore, authenticate func(*http.Request) (Auth, bool)) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth, ok := authenticate(r)
+		if !ok {
+			http.Error(w, "sign in first", http.StatusUnauthorized)
+			return
+		}
+
+		ticket, err := store.Issue(r.Context(), auth)
+		if err != nil {
+			h.logger.Error("issue ticket", "user", auth.User, "error", err)
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"ticket": ticket})
+	})
+}
+
+// SocketHandler opens a WebSocket for a request with a valid ticket in its URL, and serves it until it closes.
+func (h *Hub) SocketHandler(store TicketStore, options SocketOptions) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+
+		auth, err := store.Redeem(r.Context(), query.Get("ticket"))
+		if errors.Is(err, ErrTicketInvalid) {
+			http.Error(w, "the ticket is not valid", http.StatusUnauthorized)
+			return
+		}
+		if err != nil {
+			h.logger.Error("redeem ticket", "error", err)
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+
+		// Accept refuses a request whose Origin is not the host or one of the patterns, so another site cannot open a socket for the user
+		ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{OriginPatterns: options.OriginPatterns})
+		if err != nil {
+			return
+		}
+
+		client := Client{Auth: auth, Reconnect: query.Get("reconnect") == "1"}
+		if options.SlowWriteDelay > 0 && query.Get("slow") == "1" {
+			client.WriteDelay = options.SlowWriteDelay
+		}
+
+		h.Serve(r.Context(), ws, client)
+	})
 }
 
 func (h *Hub) Publish(e Event) {

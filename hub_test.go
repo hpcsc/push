@@ -245,6 +245,80 @@ func TestHub(t *testing.T) {
 		})
 	})
 
+	t.Run("ticket handler", func(t *testing.T) {
+		t.Run("issues a ticket that the store redeems for the authenticated user", func(t *testing.T) {
+			hub := newTestHub(t, testSettings())
+			store := push.NewMemoryTicketStore(time.Minute)
+			handler := hub.TicketHandler(store, func(*http.Request) (push.Auth, bool) {
+				return push.Auth{User: "alice"}, true
+			})
+			recorder := httptest.NewRecorder()
+
+			handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/tickets", nil))
+
+			require.Equal(t, http.StatusOK, recorder.Code)
+			var body struct {
+				Ticket string `json:"ticket"`
+			}
+			require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &body))
+			auth, err := store.Redeem(context.Background(), body.Ticket)
+			require.NoError(t, err)
+			require.Equal(t, "alice", auth.User)
+		})
+
+		t.Run("refuses a request that authenticate does not accept", func(t *testing.T) {
+			hub := newTestHub(t, testSettings())
+			handler := hub.TicketHandler(push.NewMemoryTicketStore(time.Minute), func(*http.Request) (push.Auth, bool) {
+				return push.Auth{}, false
+			})
+			recorder := httptest.NewRecorder()
+
+			handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/tickets", nil))
+
+			require.Equal(t, http.StatusUnauthorized, recorder.Code)
+		})
+	})
+
+	t.Run("socket handler", func(t *testing.T) {
+		t.Run("opens a connection for a valid ticket", func(t *testing.T) {
+			s := startSocketHandler(t, push.SocketOptions{})
+
+			conn, _, err := s.dial(t, s.ticket(t), nil)
+
+			require.NoError(t, err)
+			require.Equal(t, "welcome", readMessage(t, conn).Type)
+		})
+
+		t.Run("refuses a ticket the second time", func(t *testing.T) {
+			s := startSocketHandler(t, push.SocketOptions{})
+			ticket := s.ticket(t)
+			_, _, err := s.dial(t, ticket, nil)
+			require.NoError(t, err)
+
+			_, response, err := s.dial(t, ticket, nil)
+
+			require.Error(t, err)
+			require.Equal(t, http.StatusUnauthorized, response.StatusCode)
+		})
+
+		t.Run("refuses a handshake from a page on another site", func(t *testing.T) {
+			s := startSocketHandler(t, push.SocketOptions{})
+
+			_, response, err := s.dial(t, s.ticket(t), http.Header{"Origin": {"http://other.example"}})
+
+			require.Error(t, err)
+			require.Equal(t, http.StatusForbidden, response.StatusCode)
+		})
+
+		t.Run("accepts a handshake from a page on an allowed site", func(t *testing.T) {
+			s := startSocketHandler(t, push.SocketOptions{OriginPatterns: []string{"allowed.example"}})
+
+			conn, _, err := s.dial(t, s.ticket(t), http.Header{"Origin": {"http://allowed.example"}})
+
+			require.NoError(t, err)
+			require.Equal(t, "welcome", readMessage(t, conn).Type)
+		})
+	})
 }
 
 type memoryHistory struct {
@@ -291,12 +365,26 @@ type hubHarness struct {
 	url string
 }
 
-func startHub(t *testing.T, history push.History, settings push.Settings, client push.Client) *hubHarness {
+func newTestHub(t *testing.T, settings push.Settings) *push.Hub {
+	t.Helper()
+
+	return newTestHubWithHistory(t, memoryHistory{}, settings)
+}
+
+func newTestHubWithHistory(t *testing.T, history push.History, settings push.Settings) *push.Hub {
 	t.Helper()
 
 	access := topicAccess{"alice": {"board:red", "board:blue"}}
 	hub, err := push.NewHub(history, access, settings, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
+
+	return hub
+}
+
+func startHub(t *testing.T, history push.History, settings push.Settings, client push.Client) *hubHarness {
+	t.Helper()
+
+	hub := newTestHubWithHistory(t, history, settings)
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ws, err := websocket.Accept(w, r, nil)
@@ -343,15 +431,7 @@ func (h *hubHarness) send(t *testing.T, conn *websocket.Conn, message string) {
 func (h *hubHarness) read(t *testing.T, conn *websocket.Conn) received {
 	t.Helper()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	_, data, err := conn.Read(ctx)
-	require.NoError(t, err)
-
-	var message received
-	require.NoError(t, json.Unmarshal(data, &message))
-	return message
+	return readMessage(t, conn)
 }
 
 func (h *hubHarness) readUntilClose(t *testing.T, conn *websocket.Conn) websocket.StatusCode {
@@ -366,6 +446,59 @@ func (h *hubHarness) readUntilClose(t *testing.T, conn *websocket.Conn) websocke
 			return websocket.CloseStatus(err)
 		}
 	}
+}
+
+type socketHarness struct {
+	hub     *push.Hub
+	tickets *push.MemoryTicketStore
+	url     string
+}
+
+func startSocketHandler(t *testing.T, options push.SocketOptions) *socketHarness {
+	t.Helper()
+
+	hub := newTestHub(t, testSettings())
+	tickets := push.NewMemoryTicketStore(time.Minute)
+	server := httptest.NewServer(hub.SocketHandler(tickets, options))
+	t.Cleanup(server.Close)
+
+	return &socketHarness{hub: hub, tickets: tickets, url: "ws" + strings.TrimPrefix(server.URL, "http")}
+}
+
+func (s *socketHarness) ticket(t *testing.T) string {
+	t.Helper()
+
+	ticket, err := s.tickets.Issue(context.Background(), push.Auth{User: "alice"})
+	require.NoError(t, err)
+	return ticket
+}
+
+func (s *socketHarness) dial(t *testing.T, ticket string, header http.Header) (*websocket.Conn, *http.Response, error) {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	conn, response, err := websocket.Dial(ctx, s.url+"?ticket="+ticket, &websocket.DialOptions{HTTPHeader: header})
+	if conn != nil {
+		t.Cleanup(func() { _ = conn.CloseNow() })
+	}
+
+	return conn, response, err
+}
+
+func readMessage(t *testing.T, conn *websocket.Conn) received {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	_, data, err := conn.Read(ctx)
+	require.NoError(t, err)
+
+	var message received
+	require.NoError(t, json.Unmarshal(data, &message))
+	return message
 }
 
 func testSettings() push.Settings {
