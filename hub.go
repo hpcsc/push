@@ -38,11 +38,10 @@ type Auth struct {
 	ExpiresAt time.Time
 }
 
-type Client struct {
-	Auth      Auth
-	Reconnect bool
-	// WriteDelay makes the server wait before each message to this client. Use it only to show a slow client in tests and demos.
-	WriteDelay time.Duration
+type client struct {
+	auth       Auth
+	reconnect  bool
+	writeDelay time.Duration
 }
 
 type Settings struct {
@@ -178,21 +177,20 @@ func (h *Hub) Metrics() expvar.Var {
 	return h.metrics
 }
 
-// Serve returns when the connection closes.
-func (h *Hub) Serve(ctx context.Context, ws *websocket.Conn, client Client) {
+func (h *Hub) serve(ctx context.Context, ws *websocket.Conn, client client) {
 	ws.SetReadLimit(h.settings.ReadLimit)
 
 	authExpiresAt := time.Now().Add(h.settings.AuthTTL)
-	if !client.Auth.ExpiresAt.IsZero() && client.Auth.ExpiresAt.Before(authExpiresAt) {
-		authExpiresAt = client.Auth.ExpiresAt
+	if !client.auth.ExpiresAt.IsZero() && client.auth.ExpiresAt.Before(authExpiresAt) {
+		authExpiresAt = client.auth.ExpiresAt
 	}
 
 	c := newConnection(ctx, h, ws, client, authExpiresAt)
 	h.add(c)
 	defer h.remove(c)
 
-	h.metrics.connectionOpened(client.Reconnect)
-	h.logger.Info("connection opened", "connection", c.id, "user", client.Auth.User, "reconnect", client.Reconnect)
+	h.metrics.connectionOpened(client.reconnect)
+	h.logger.Info("connection opened", "connection", c.id, "user", client.auth.User, "reconnect", client.reconnect)
 
 	c.run()
 }
@@ -232,12 +230,12 @@ func (h *Hub) SocketHandler(authenticate func(*http.Request) (Auth, error)) http
 		}
 
 		query := r.URL.Query()
-		client := Client{Auth: auth, Reconnect: query.Get("reconnect") == "1"}
+		var writeDelay time.Duration
 		if h.settings.SlowWriteDelay > 0 && query.Get("slow") == "1" {
-			client.WriteDelay = h.settings.SlowWriteDelay
+			writeDelay = h.settings.SlowWriteDelay
 		}
 
-		h.Serve(r.Context(), ws, client)
+		h.serve(r.Context(), ws, client{auth: auth, reconnect: query.Get("reconnect") == "1", writeDelay: writeDelay})
 	})
 }
 

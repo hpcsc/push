@@ -158,9 +158,9 @@ func TestHub(t *testing.T) {
 
 	t.Run("expiry", func(t *testing.T) {
 		t.Run("closes with 4001 when the auth expires", func(t *testing.T) {
-			client := alice()
-			client.Auth.ExpiresAt = time.Now().Add(100 * time.Millisecond)
-			h := startHub(t, memoryHistory{}, testSettings(), client)
+			auth := alice()
+			auth.ExpiresAt = time.Now().Add(100 * time.Millisecond)
+			h := startHub(t, memoryHistory{}, testSettings(), auth)
 			conn := h.dial(t)
 
 			require.Equal(t, push.CloseAuthExpired, h.readUntilClose(t, conn))
@@ -190,10 +190,9 @@ func TestHub(t *testing.T) {
 			settings := testSettings()
 			settings.SendQueueSize = 2
 			settings.ReplayLimit = 1
-			client := alice()
-			client.WriteDelay = 100 * time.Millisecond
-			h := startHub(t, memoryHistory{}, settings, client)
-			conn := h.dial(t)
+			settings.SlowWriteDelay = 100 * time.Millisecond
+			h := startHub(t, memoryHistory{}, settings, alice())
+			conn := h.dialSlow(t)
 			h.subscribe(t, conn, "board:red", position(0))
 
 			for n := range 5 {
@@ -204,10 +203,10 @@ func TestHub(t *testing.T) {
 		})
 
 		t.Run("replaces a waiting event of a card with the newer event of that card", func(t *testing.T) {
-			client := alice()
-			client.WriteDelay = 100 * time.Millisecond
-			h := startHub(t, memoryHistory{}, testSettings(), client)
-			conn := h.dial(t)
+			settings := testSettings()
+			settings.SlowWriteDelay = 100 * time.Millisecond
+			h := startHub(t, memoryHistory{}, settings, alice())
+			conn := h.dialSlow(t)
 			h.subscribe(t, conn, "board:red", position(0))
 
 			for n := range 5 {
@@ -563,17 +562,13 @@ func newTestHubWithHistory(t *testing.T, history push.History, settings push.Set
 	return hub
 }
 
-func startHub(t *testing.T, history push.History, settings push.Settings, client push.Client) *hubHarness {
+func startHub(t *testing.T, history push.History, settings push.Settings, auth push.Auth) *hubHarness {
 	t.Helper()
 
 	hub := newTestHubWithHistory(t, history, settings)
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ws, err := websocket.Accept(w, r, nil)
-		if err != nil {
-			return
-		}
-		hub.Serve(r.Context(), ws, client)
+	server := httptest.NewServer(hub.SocketHandler(func(*http.Request) (push.Auth, error) {
+		return auth, nil
 	}))
 	t.Cleanup(server.Close)
 
@@ -583,10 +578,23 @@ func startHub(t *testing.T, history push.History, settings push.Settings, client
 func (h *hubHarness) dial(t *testing.T) *websocket.Conn {
 	t.Helper()
 
+	return h.dialURL(t, h.url)
+}
+
+// dialSlow asks for slow mode, so that the server waits Settings.SlowWriteDelay before each message.
+func (h *hubHarness) dialSlow(t *testing.T) *websocket.Conn {
+	t.Helper()
+
+	return h.dialURL(t, h.url+"?slow=1")
+}
+
+func (h *hubHarness) dialURL(t *testing.T, url string) *websocket.Conn {
+	t.Helper()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	conn, _, err := websocket.Dial(ctx, h.url, nil)
+	conn, _, err := websocket.Dial(ctx, url, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.CloseNow() })
 
@@ -704,8 +712,8 @@ func testSettings() push.Settings {
 	}
 }
 
-func alice() push.Client {
-	return push.Client{Auth: push.Auth{User: "alice", ExpiresAt: time.Now().Add(time.Hour)}}
+func alice() push.Auth {
+	return push.Auth{User: "alice", ExpiresAt: time.Now().Add(time.Hour)}
 }
 
 func cardEvent(topic string, n int) push.Event {

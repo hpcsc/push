@@ -29,7 +29,7 @@ type connection struct {
 	id     string
 	hub    *Hub
 	ws     *websocket.Conn
-	client Client
+	client client
 	maxAge time.Duration
 
 	authExpiresAt time.Time
@@ -46,7 +46,7 @@ type connection struct {
 	subscriptions map[string]*subscription
 }
 
-func newConnection(ctx context.Context, hub *Hub, ws *websocket.Conn, client Client, authExpiresAt time.Time) *connection {
+func newConnection(ctx context.Context, hub *Hub, ws *websocket.Conn, client client, authExpiresAt time.Time) *connection {
 	ctx, cancel := context.WithCancel(ctx)
 	settings := hub.settings
 
@@ -112,7 +112,7 @@ func (c *connection) topics() []string {
 func (c *connection) stop(code websocket.StatusCode, reason string) {
 	c.stopOnce.Do(func() {
 		c.hub.metrics.connectionClosed(fmt.Sprintf("server_%d", code))
-		c.hub.logger.Info("connection closes", "connection", c.id, "user", c.client.Auth.User, "code", int(code), "reason", reason)
+		c.hub.logger.Info("connection closes", "connection", c.id, "user", c.client.auth.User, "code", int(code), "reason", reason)
 		c.cancel()
 		// Publish calls stop with the hub lock held, and Close can wait 10 s for the client
 		go c.ws.Close(code, reason)
@@ -122,7 +122,7 @@ func (c *connection) stop(code websocket.StatusCode, reason string) {
 func (c *connection) end(cause string, err error) {
 	c.stopOnce.Do(func() {
 		c.hub.metrics.connectionClosed(cause)
-		c.hub.logger.Info("connection ended", "connection", c.id, "user", c.client.Auth.User, "cause", cause, "error", err)
+		c.hub.logger.Info("connection ended", "connection", c.id, "user", c.client.auth.User, "cause", cause, "error", err)
 		c.cancel()
 	})
 }
@@ -175,7 +175,7 @@ func (c *connection) handle(data []byte) {
 }
 
 func (c *connection) subscribe(topic string, after string) {
-	if !c.hub.access.CanSubscribe(c.client.Auth.User, topic) {
+	if !c.hub.access.CanSubscribe(c.client.auth.User, topic) {
 		c.send("", outbound{Type: "error", Topic: topic, Code: "forbidden"})
 		return
 	}
@@ -248,11 +248,11 @@ func (c *connection) writeLoop() {
 			return
 		}
 
-		if c.client.WriteDelay > 0 {
+		if c.client.writeDelay > 0 {
 			select {
 			case <-c.ctx.Done():
 				return
-			case <-time.After(c.client.WriteDelay):
+			case <-time.After(c.client.writeDelay):
 			}
 		}
 
