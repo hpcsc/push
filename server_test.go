@@ -186,31 +186,33 @@ func TestServer(t *testing.T) {
 	})
 
 	t.Run("backpressure", func(t *testing.T) {
-		t.Run("closes with 4002 when the send queue is full", func(t *testing.T) {
+		t.Run("closes with 4002 when the send queue of a slow client is full", func(t *testing.T) {
 			settings := testSettings()
 			settings.SendQueueSize = 2
 			settings.MaxReplayEvents = 1
-			settings.SlowWriteDelay = 100 * time.Millisecond
+			settings.SlowWriteDelay = 200 * time.Millisecond
 			h := startServer(t, memoryHistory{}, settings, alice())
 			conn := h.dialSlow(t)
 			h.subscribe(t, conn, "board:red", position(0))
 
 			for n := range 5 {
 				h.server.Publish(cardEvent("board:red", n+1))
+				time.Sleep(publishPause)
 			}
 
 			require.Equal(t, push.CloseSendQueueFull, h.readUntilClose(t, conn))
 		})
 
-		t.Run("replaces a waiting event of a card with the newer event of that card", func(t *testing.T) {
+		t.Run("replaces a waiting event of a card with the newer event of that card for a slow client", func(t *testing.T) {
 			settings := testSettings()
-			settings.SlowWriteDelay = 100 * time.Millisecond
+			settings.SlowWriteDelay = 200 * time.Millisecond
 			h := startServer(t, memoryHistory{}, settings, alice())
 			conn := h.dialSlow(t)
 			h.subscribe(t, conn, "board:red", position(0))
 
 			for n := range 5 {
 				h.server.Publish(push.Event{Topic: "board:red", Key: "card-1", Position: position(n + 1), Data: json.RawMessage(`{}`)})
+				time.Sleep(publishPause)
 			}
 
 			var positions []string
@@ -471,6 +473,9 @@ func TestServer(t *testing.T) {
 		})
 	})
 }
+
+// publishPause lets a client at normal speed write each event before the next one, so that only slow mode fills the send queue.
+const publishPause = 25 * time.Millisecond
 
 type memoryHistory struct {
 	events      []push.Event
