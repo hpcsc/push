@@ -15,7 +15,7 @@ A project gives the module the history of its updates, its access rules and its 
 | --- | --- |
 | `github.com/hpcsc/push` | The push server, its settings, and the interfaces that a project implements |
 | `github.com/hpcsc/push/ticket` | One-time tickets for the WebSocket handshake: `ticket.Store`, the ticket endpoint, and the `Redeemer` for the socket handler |
-| `github.com/hpcsc/push/ticket/store` | `store.NewMemory`, a `ticket.Store` for tests and for one instance |
+| `github.com/hpcsc/push/ticket/store` | Two `ticket.Store` types: `store.NewPostgres` for more than one instance, and `store.NewMemory` for tests and one instance |
 | `@hpcsc/push` in [`browser/`](browser/README.md) | The browser client in TypeScript, with a React hook |
 
 ## How the Module Fits Into a Service
@@ -34,7 +34,7 @@ flowchart TB
         end
         snapshot["Snapshot endpoint<br/>state and position"]
         authenticate["authenticate<br/>your session or token"]
-        tickets["ticket.Store"]
+        tickets["store.NewPostgres<br/>or your own ticket.Store"]
         access["Access"]
         history["History"]
         source["Source"]
@@ -61,8 +61,8 @@ flowchart TB
 
     classDef lib fill:#dbeafe,stroke:#1d4ed8,color:#111827
     classDef yours fill:#fef3c7,stroke:#b45309,color:#111827
-    class ticketHandler,redeemer,socketHandler,healthHandler,server lib
-    class snapshot,authenticate,tickets,access,history,source yours
+    class ticketHandler,redeemer,socketHandler,healthHandler,server,tickets lib
+    class snapshot,authenticate,access,history,source yours
 ```
 
 The blue boxes come from the module. The yellow boxes are the code of your service.
@@ -80,7 +80,7 @@ Each instance runs its own push server, and each source reads every event. So ea
 | --- | --- |
 | `History` | Returns the updates of a topic after a position, with a limit. Returns `ErrReplayUnavailable` when it cannot return all of them |
 | `Access` | Says whether a user can subscribe to a topic |
-| `ticket.Store` | Issues and redeems one-time tickets. With more than one instance, all instances must share the store. `store.NewMemory` suits tests and one instance |
+| `ticket.Store` | Issues and redeems one-time tickets. With more than one instance, all instances must share the store. `store.NewPostgres` does this with Postgres. Write your own only for another database |
 | A source | Calls `server.Publish` with an update for each new event, in position order, with no gap |
 | A snapshot endpoint | Returns the state of a topic and the position of the last update in that state |
 
@@ -104,10 +104,25 @@ server.Drain(ctx)
 httpServer.Shutdown(ctx)
 ```
 
-- `tickets` is your `ticket.Store`, for example `store.NewMemory(30 * time.Second)` in a test.
+- `tickets` is a `ticket.Store`, for example `store.NewPostgres` (see [Tickets in Postgres](#tickets-in-postgres)), or `store.NewMemory(30 * time.Second)` in a test.
 - `authenticate` is a `push.AuthenticateFunc`: a `func(*http.Request) (push.Auth, error)`. It returns the user of the request and the end of their auth, for example the expiry of the session. For a request without valid credentials, it returns `push.ErrUnauthenticated`, and the handler answers 401. Another error gives 500.
 - `SocketHandler` also takes a `push.AuthenticateFunc`. A project with its own handshake, for example a cookie on the same site, gives its own function and needs no tickets.
 - `http.Server.Shutdown` does not wait for WebSockets, so call `Drain` first.
+
+## Tickets in Postgres
+
+```go
+db := stdlib.OpenDBFromPool(pool) // with pgx. store.NewPostgres takes a database/sql handle of any Postgres driver
+tickets := store.NewPostgres(db, 30*time.Second)
+
+// on a schedule, for example each minute
+deleted, err := tickets.DeleteExpired(ctx)
+```
+
+- Add `store.PostgresSchema` to the migrations of your project. It creates the table `push_tickets`.
+- `Redeem` deletes and reads a ticket in one statement, so two instances cannot both redeem it.
+- The clock of the database decides when a ticket expires, so the clocks of the instances do not matter.
+- `Redeem` refuses an expired ticket also before `DeleteExpired` deletes it. `DeleteExpired` only keeps the table small.
 
 ## Updates
 
@@ -259,7 +274,6 @@ flowchart TB
         source["Source"]
         historyAdapter["History adapter"]
         accessAdapter["Access adapter"]
-        storeAdapter["Ticket store<br/>in your database"]
         authenticate["authenticate<br/>your session check"]
     end
     subgraph pushPkg["push"]
@@ -276,6 +290,7 @@ flowchart TB
         store(["Store"])
     end
     subgraph ticketStorePkg["push/ticket/store"]
+        postgres["NewPostgres"]
         memory["NewMemory"]
     end
     subgraph sendPkg["push/internal/send"]
@@ -288,7 +303,6 @@ flowchart TB
     source -->|Publish| server
     historyAdapter -->|implements| history
     accessAdapter -->|implements| access
-    storeAdapter -->|implements| store
     authenticate --> auth
     server --> settings
     server --> update
@@ -303,12 +317,13 @@ flowchart TB
     redeemer --> store
     redeemer --> auth
     store --> auth
+    postgres -->|implements| store
     memory -->|implements| store
 
     classDef lib fill:#dbeafe,stroke:#1d4ed8,color:#111827
     classDef yours fill:#fef3c7,stroke:#b45309,color:#111827
-    class server,settings,update,history,access,auth,handler,redeemer,store,memory,queue,recentUpdates lib
-    class source,historyAdapter,accessAdapter,storeAdapter,authenticate yours
+    class server,settings,update,history,access,auth,handler,redeemer,store,postgres,memory,queue,recentUpdates lib
+    class source,historyAdapter,accessAdapter,authenticate yours
 ```
 
 Each arrow points down, and no arrow goes from `push` to `push/ticket`. `SocketHandler` takes a function that returns an `Auth`, and the project gives it `ticket.Redeemer`. So the server does not know about tickets, and a project with its own handshake gives its own function.
@@ -348,3 +363,7 @@ flowchart LR
 - `Server` encodes each published update one time, as a `delivery`. Every subscription and the recent updates get the same `delivery`, so a fan-out to many connections encodes nothing again.
 - A `subscription` puts the replay and the live updates of one topic in position order. Then the `connection` puts them in its send queue, and only its write loop writes to the socket.
 - `Server` and `connection` also read `Settings` and write `metrics`. These arrows are not in the diagram, because every part has them.
+
+## Development
+
+`task check` runs every check that CI runs: the Go lint, the Go tests, `govulncheck`, and the unit tests and the end-to-end tests of the browser client. It needs Go, Node and Docker: `task test` starts Postgres on port 5443 for the tests of the Postgres ticket store, and `task db:stop` stops it.

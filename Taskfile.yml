@@ -1,5 +1,8 @@
 version: '3'
 
+env:
+  TEST_DATABASE_URL: '{{.TEST_DATABASE_URL | default "postgres://push:push@127.0.0.1:5443/push?sslmode=disable"}}'
+
 tasks:
   default:
     desc: List the tasks
@@ -7,8 +10,19 @@ tasks:
     cmds:
       - task --list
 
+  db:
+    desc: Start Postgres for the tests of the Postgres ticket store, and wait until it is ready
+    cmds:
+      - docker compose up -d --wait
+
+  db:stop:
+    desc: Stop the Postgres of the tests. Its data is in memory, so nothing stays
+    cmds:
+      - docker compose down
+
   test:
-    desc: Run the tests with the race detector. Give go test flags after --, for example `task test -- -run TestHub`
+    desc: Run the tests with the race detector, against the Postgres of task db. Give go test flags after --, for example `task test -- -run TestServer`
+    deps: [db]
     cmds:
       - gotestsum --format pkgname-and-test-fails -- -race -cover {{.CLI_ARGS}} ./...
 
