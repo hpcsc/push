@@ -5,10 +5,10 @@ import (
 	"time"
 )
 
-type Event struct {
+type Update struct {
 	Topic string
 	Key   string
-	// Position must sort as text in the order of the events of its topic: the server and the client compare it as text.
+	// Position must sort as text in the order of the updates of its topic: the server and the client compare it as text.
 	Position  string
 	CreatedAt time.Time
 	Data      json.RawMessage

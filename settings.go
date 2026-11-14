@@ -12,9 +12,9 @@ type Settings struct {
 	AuthTTL           time.Duration
 	MaxAge            time.Duration
 	SendQueueSize     int
-	MaxReplayEvents   int
-	// MaxRecentEvents is the number of published events, over all topics, that the server keeps for replays. 0 keeps none.
-	MaxRecentEvents      int
+	MaxReplayUpdates  int
+	// MaxRecentUpdates is the number of published updates, over all topics, that the server keeps for replays. 0 keeps none.
+	MaxRecentUpdates     int
 	MaxConcurrentReplays int
 	ReplayTimeout        time.Duration
 	WriteTimeout         time.Duration
@@ -38,8 +38,8 @@ func DefaultSettings() Settings {
 		AuthTTL:              15 * time.Minute,
 		MaxAge:               30 * time.Minute,
 		SendQueueSize:        256,
-		MaxReplayEvents:      200,
-		MaxRecentEvents:      10_000,
+		MaxReplayUpdates:     200,
+		MaxRecentUpdates:     10_000,
 		MaxConcurrentReplays: 8,
 		ReplayTimeout:        5 * time.Second,
 		WriteTimeout:         10 * time.Second,
@@ -61,7 +61,7 @@ func (s Settings) check() error {
 		{"AuthTTL", float64(s.AuthTTL)},
 		{"MaxAge", float64(s.MaxAge)},
 		{"SendQueueSize", float64(s.SendQueueSize)},
-		{"MaxReplayEvents", float64(s.MaxReplayEvents)},
+		{"MaxReplayUpdates", float64(s.MaxReplayUpdates)},
 		{"MaxConcurrentReplays", float64(s.MaxConcurrentReplays)},
 		{"ReplayTimeout", float64(s.ReplayTimeout)},
 		{"WriteTimeout", float64(s.WriteTimeout)},
@@ -77,18 +77,18 @@ func (s Settings) check() error {
 		}
 	}
 
-	if s.MaxRecentEvents < 0 {
-		problems = append(problems, errors.New("MaxRecentEvents must not be less than 0"))
+	if s.MaxRecentUpdates < 0 {
+		problems = append(problems, errors.New("MaxRecentUpdates must not be less than 0"))
 	}
 
 	if s.MaxConnections < 0 {
 		problems = append(problems, errors.New("MaxConnections must not be less than 0"))
 	}
 
-	if s.MaxReplayEvents >= s.SendQueueSize {
+	if s.MaxReplayUpdates >= s.SendQueueSize {
 		problems = append(problems, fmt.Errorf(
-			"MaxReplayEvents (%d) must be smaller than SendQueueSize (%d): a replay goes into the send queue at once",
-			s.MaxReplayEvents, s.SendQueueSize))
+			"MaxReplayUpdates (%d) must be smaller than SendQueueSize (%d): a replay goes into the send queue at once",
+			s.MaxReplayUpdates, s.SendQueueSize))
 	}
 
 	return errors.Join(problems...)

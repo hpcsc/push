@@ -24,9 +24,9 @@ import (
 
 func TestServer(t *testing.T) {
 	t.Run("subscribe", func(t *testing.T) {
-		t.Run("replays the events after the cursor and then sends live events", func(t *testing.T) {
-			history := memoryHistory{events: []push.Event{
-				cardEvent("board:red", 1), cardEvent("board:red", 2), cardEvent("board:red", 3),
+		t.Run("replays the updates after the cursor and then sends live updates", func(t *testing.T) {
+			history := memoryHistory{updates: []push.Update{
+				cardUpdate("board:red", 1), cardUpdate("board:red", 2), cardUpdate("board:red", 3),
 			}}
 			h := startServer(t, history, testSettings(), alice())
 			conn := h.dial(t)
@@ -39,7 +39,7 @@ func TestServer(t *testing.T) {
 			require.Equal(t, position(2), h.read(t, conn).Position)
 			require.Equal(t, position(3), h.read(t, conn).Position)
 
-			h.server.Publish(cardEvent("board:red", 4))
+			h.server.Publish(cardUpdate("board:red", 4))
 			require.Equal(t, position(4), h.read(t, conn).Position)
 		})
 
@@ -79,27 +79,27 @@ func TestServer(t *testing.T) {
 	})
 
 	t.Run("publish", func(t *testing.T) {
-		t.Run("skips an event that the replay sent before", func(t *testing.T) {
-			history := memoryHistory{events: []push.Event{cardEvent("board:red", 1), cardEvent("board:red", 2)}}
+		t.Run("skips an update that the replay sent before", func(t *testing.T) {
+			history := memoryHistory{updates: []push.Update{cardUpdate("board:red", 1), cardUpdate("board:red", 2)}}
 			h := startServer(t, history, testSettings(), alice())
 			conn := h.dial(t)
 			h.subscribe(t, conn, "board:red", position(0))
 			require.Equal(t, position(1), h.read(t, conn).Position)
 			require.Equal(t, position(2), h.read(t, conn).Position)
 
-			h.server.Publish(cardEvent("board:red", 2))
-			h.server.Publish(cardEvent("board:red", 3))
+			h.server.Publish(cardUpdate("board:red", 2))
+			h.server.Publish(cardUpdate("board:red", 3))
 
 			require.Equal(t, position(3), h.read(t, conn).Position)
 		})
 
-		t.Run("sends no event of a topic without a subscription", func(t *testing.T) {
+		t.Run("sends no update of a topic without a subscription", func(t *testing.T) {
 			h := startServer(t, memoryHistory{}, testSettings(), alice())
 			conn := h.dial(t)
 			h.subscribe(t, conn, "board:red", position(0))
 
-			h.server.Publish(cardEvent("board:blue", 1))
-			h.server.Publish(cardEvent("board:red", 2))
+			h.server.Publish(cardUpdate("board:blue", 1))
+			h.server.Publish(cardUpdate("board:red", 2))
 
 			received := h.read(t, conn)
 			require.Equal(t, "board:red", received.Topic)
@@ -189,21 +189,21 @@ func TestServer(t *testing.T) {
 		t.Run("closes with 4002 when the send queue of a slow client is full", func(t *testing.T) {
 			settings := testSettings()
 			settings.SendQueueSize = 2
-			settings.MaxReplayEvents = 1
+			settings.MaxReplayUpdates = 1
 			settings.SlowWriteDelay = 200 * time.Millisecond
 			h := startServer(t, memoryHistory{}, settings, alice())
 			conn := h.dialSlow(t)
 			h.subscribe(t, conn, "board:red", position(0))
 
 			for n := range 5 {
-				h.server.Publish(cardEvent("board:red", n+1))
+				h.server.Publish(cardUpdate("board:red", n+1))
 				time.Sleep(publishPause)
 			}
 
 			require.Equal(t, push.CloseSendQueueFull, h.readUntilClose(t, conn))
 		})
 
-		t.Run("replaces a waiting event of a card with the newer event of that card for a slow client", func(t *testing.T) {
+		t.Run("replaces a waiting update of a card with the newer update of that card for a slow client", func(t *testing.T) {
 			settings := testSettings()
 			settings.SlowWriteDelay = 200 * time.Millisecond
 			h := startServer(t, memoryHistory{}, settings, alice())
@@ -211,7 +211,7 @@ func TestServer(t *testing.T) {
 			h.subscribe(t, conn, "board:red", position(0))
 
 			for n := range 5 {
-				h.server.Publish(push.Event{Topic: "board:red", Key: "card-1", Position: position(n + 1), Data: json.RawMessage(`{}`)})
+				h.server.Publish(push.Update{Topic: "board:red", Key: "card-1", Position: position(n + 1), Data: json.RawMessage(`{}`)})
 				time.Sleep(publishPause)
 			}
 
@@ -224,14 +224,14 @@ func TestServer(t *testing.T) {
 	})
 
 	t.Run("settings", func(t *testing.T) {
-		t.Run("refuses MaxReplayEvents that is not smaller than SendQueueSize", func(t *testing.T) {
+		t.Run("refuses MaxReplayUpdates that is not smaller than SendQueueSize", func(t *testing.T) {
 			settings := testSettings()
 			settings.SendQueueSize = 64
-			settings.MaxReplayEvents = 64
+			settings.MaxReplayUpdates = 64
 
 			_, err := push.NewServer(memoryHistory{}, topicAccess{}, settings, slog.New(slog.DiscardHandler))
 
-			require.ErrorContains(t, err, "MaxReplayEvents (64) must be smaller than SendQueueSize (64)")
+			require.ErrorContains(t, err, "MaxReplayUpdates (64) must be smaller than SendQueueSize (64)")
 		})
 
 		t.Run("refuses a heartbeat interval of 0", func(t *testing.T) {
@@ -388,12 +388,12 @@ func TestServer(t *testing.T) {
 		})
 	})
 
-	t.Run("replay from recent events", func(t *testing.T) {
-		t.Run("replays published events with no History call", func(t *testing.T) {
+	t.Run("replay from recent updates", func(t *testing.T) {
+		t.Run("replays published updates with no History call", func(t *testing.T) {
 			history := &countingHistory{}
 			h := startServer(t, history, testSettings(), alice())
 			for n := range 3 {
-				h.server.Publish(cardEvent("board:red", n+1))
+				h.server.Publish(cardUpdate("board:red", n+1))
 			}
 			conn := h.dial(t)
 
@@ -405,13 +405,13 @@ func TestServer(t *testing.T) {
 			require.Zero(t, history.calls.Load())
 		})
 
-		t.Run("reads History for a cursor before the first recent event", func(t *testing.T) {
-			history := &countingHistory{memoryHistory: memoryHistory{events: []push.Event{
-				cardEvent("board:red", 1), cardEvent("board:red", 2), cardEvent("board:red", 3),
+		t.Run("reads History for a cursor before the first recent update", func(t *testing.T) {
+			history := &countingHistory{memoryHistory: memoryHistory{updates: []push.Update{
+				cardUpdate("board:red", 1), cardUpdate("board:red", 2), cardUpdate("board:red", 3),
 			}}}
 			h := startServer(t, history, testSettings(), alice())
-			h.server.Publish(cardEvent("board:red", 2))
-			h.server.Publish(cardEvent("board:red", 3))
+			h.server.Publish(cardUpdate("board:red", 2))
+			h.server.Publish(cardUpdate("board:red", 3))
 			conn := h.dial(t)
 
 			h.send(t, conn, `{"type":"subscribe","topic":"board:red","after":"0000"}`)
@@ -420,13 +420,13 @@ func TestServer(t *testing.T) {
 			require.Equal(t, int32(1), history.calls.Load())
 		})
 
-		t.Run("asks for a resync with no History call when the recent events dropped an event after the cursor", func(t *testing.T) {
+		t.Run("asks for a resync with no History call when the recent updates dropped an update after the cursor", func(t *testing.T) {
 			settings := testSettings()
-			settings.MaxReplayEvents = 2
+			settings.MaxReplayUpdates = 2
 			history := &countingHistory{}
 			h := startServer(t, history, settings, alice())
 			for n := range 3 {
-				h.server.Publish(cardEvent("board:red", n+1))
+				h.server.Publish(cardUpdate("board:red", n+1))
 			}
 			conn := h.dial(t)
 
@@ -436,16 +436,16 @@ func TestServer(t *testing.T) {
 			require.Zero(t, history.calls.Load())
 		})
 
-		t.Run("reads History for a topic that the recent events dropped to stay under MaxRecentEvents", func(t *testing.T) {
+		t.Run("reads History for a topic that the recent updates dropped to stay under MaxRecentUpdates", func(t *testing.T) {
 			settings := testSettings()
-			settings.MaxRecentEvents = 2
-			history := &countingHistory{memoryHistory: memoryHistory{events: []push.Event{
-				cardEvent("board:red", 1), cardEvent("board:red", 2),
+			settings.MaxRecentUpdates = 2
+			history := &countingHistory{memoryHistory: memoryHistory{updates: []push.Update{
+				cardUpdate("board:red", 1), cardUpdate("board:red", 2),
 			}}}
 			h := startServer(t, history, settings, alice())
-			h.server.Publish(cardEvent("board:red", 1))
-			h.server.Publish(cardEvent("board:red", 2))
-			h.server.Publish(cardEvent("board:blue", 3))
+			h.server.Publish(cardUpdate("board:red", 1))
+			h.server.Publish(cardUpdate("board:red", 2))
+			h.server.Publish(cardUpdate("board:blue", 3))
 			conn := h.dial(t)
 
 			h.send(t, conn, `{"type":"subscribe","topic":"board:red","after":"0001"}`)
@@ -474,21 +474,21 @@ func TestServer(t *testing.T) {
 	})
 }
 
-// publishPause lets a client at normal speed write each event before the next one, so that only slow mode fills the send queue.
+// publishPause lets a client at normal speed write each update before the next one, so that only slow mode fills the send queue.
 const publishPause = 25 * time.Millisecond
 
 type memoryHistory struct {
-	events      []push.Event
+	updates     []push.Update
 	unavailable bool
 }
 
-func (m memoryHistory) EventsAfter(_ context.Context, topic string, after string, limit int) ([]push.Event, error) {
+func (m memoryHistory) UpdatesAfter(_ context.Context, topic string, after string, limit int) ([]push.Update, error) {
 	if m.unavailable {
 		return nil, push.ErrReplayUnavailable
 	}
 
-	var found []push.Event
-	for _, e := range m.events {
+	var found []push.Update
+	for _, e := range m.updates {
 		if e.Topic == topic && e.Position > after {
 			found = append(found, e)
 		}
@@ -506,9 +506,9 @@ type countingHistory struct {
 	calls atomic.Int32
 }
 
-func (c *countingHistory) EventsAfter(ctx context.Context, topic string, after string, limit int) ([]push.Event, error) {
+func (c *countingHistory) UpdatesAfter(ctx context.Context, topic string, after string, limit int) ([]push.Update, error) {
 	c.calls.Add(1)
-	return c.memoryHistory.EventsAfter(ctx, topic, after, limit)
+	return c.memoryHistory.UpdatesAfter(ctx, topic, after, limit)
 }
 
 // blockingHistory holds its replay slot until the test ends, also after the replay timeout.
@@ -525,7 +525,7 @@ func newBlockingHistory(t *testing.T) *blockingHistory {
 	return history
 }
 
-func (b *blockingHistory) EventsAfter(context.Context, string, string, int) ([]push.Event, error) {
+func (b *blockingHistory) UpdatesAfter(context.Context, string, string, int) ([]push.Update, error) {
 	b.started <- struct{}{}
 	<-b.release
 	return nil, nil
@@ -703,8 +703,8 @@ func testSettings() push.Settings {
 		AuthTTL:              time.Hour,
 		MaxAge:               time.Hour,
 		SendQueueSize:        64,
-		MaxReplayEvents:      50,
-		MaxRecentEvents:      1000,
+		MaxReplayUpdates:     50,
+		MaxRecentUpdates:     1000,
 		MaxConcurrentReplays: 4,
 		ReplayTimeout:        time.Second,
 		WriteTimeout:         time.Second,
@@ -721,8 +721,8 @@ func alice() push.Auth {
 	return push.Auth{User: "alice", ExpiresAt: time.Now().Add(time.Hour)}
 }
 
-func cardEvent(topic string, n int) push.Event {
-	return push.Event{
+func cardUpdate(topic string, n int) push.Update {
+	return push.Update{
 		Topic:    topic,
 		Key:      strconv.Itoa(n),
 		Position: position(n),

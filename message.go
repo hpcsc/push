@@ -28,17 +28,17 @@ type serverMessage struct {
 	createdAt time.Time
 }
 
-func eventMessage(e Event) serverMessage {
+func updateMessage(u Update) serverMessage {
 	return serverMessage{
-		Type:      "event",
-		Topic:     e.Topic,
-		Position:  e.Position,
-		Data:      e.Data,
-		createdAt: e.CreatedAt,
+		Type:      "update",
+		Topic:     u.Topic,
+		Position:  u.Position,
+		Data:      u.Data,
+		createdAt: u.CreatedAt,
 	}
 }
 
-// frame is an encoded message. One frame of an event goes to every connection on its topic.
+// frame is an encoded message. One frame of an update goes to every connection on its topic.
 type frame struct {
 	data      []byte
 	createdAt time.Time

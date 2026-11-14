@@ -1,12 +1,12 @@
 package push
 
 type delivery struct {
-	event Event
-	frame frame
+	update Update
+	frame  frame
 }
 
-func newDelivery(e Event) (delivery, error) {
-	f, err := encode(eventMessage(e))
+func newDelivery(u Update) (delivery, error) {
+	f, err := encode(updateMessage(u))
 
-	return delivery{event: e, frame: f}, err
+	return delivery{update: u, frame: f}, err
 }

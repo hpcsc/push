@@ -44,9 +44,9 @@ func (s *subscription) finishReplay(replayed []delivery) {
 	s.pending = nil
 }
 
-// caller must hold s.mu, so that the events of one topic enter the send queue in position order
+// caller must hold s.mu, so that the updates of one topic enter the send queue in position order
 func (s *subscription) sendNewer(d delivery) error {
-	if d.event.Position <= s.cursor {
+	if d.update.Position <= s.cursor {
 		return nil
 	}
 
@@ -54,6 +54,6 @@ func (s *subscription) sendNewer(d delivery) error {
 		return err
 	}
 
-	s.cursor = d.event.Position
+	s.cursor = d.update.Position
 	return nil
 }

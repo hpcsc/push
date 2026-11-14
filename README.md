@@ -1,15 +1,15 @@
 # push
 
-`push` sends events from a Go server to browsers over WebSockets. It handles the failures of long connections:
+`push` sends updates from a Go server to browsers over WebSockets. It handles the failures of long connections:
 
 - connections that die with no close frame
-- events that a client misses while it reconnects
+- updates that a client misses while it reconnects
 - clients that read slowly
 - auth that expires on an open connection
 - deploys that close every connection of an instance
 - clients that send too much
 
-A project gives the module its event store, its access rules and its ticket store. The module does the rest.
+A project gives the module the history of its updates, its access rules and its ticket store. The module does the rest.
 
 | Package | Contents |
 | --- | --- |
@@ -43,7 +43,7 @@ flowchart TB
     browser --> lb
     lb -->|1. GET snapshot| snapshot
     lb -->|2. POST ticket| ticketHandler
-    lb -->|3. WebSocket for the events| socketHandler
+    lb -->|3. WebSocket for the updates| socketHandler
     lb -->|health check| healthHandler
     ticketHandler --> authenticate
     ticketHandler -->|Issue| tickets
@@ -51,7 +51,7 @@ flowchart TB
     redeemer -->|Redeem| tickets
     socketHandler --> server
     server -->|CanSubscribe| access
-    server -->|EventsAfter| history
+    server -->|UpdatesAfter| history
     source -->|Publish| server
     snapshot --> store
     history --> store
@@ -66,22 +66,22 @@ flowchart TB
 
 The blue boxes come from the module. The yellow boxes are the code of your service.
 
-1. The client loads the state of a topic, and the position of the last event in that state, from your snapshot endpoint.
+1. The client loads the state of a topic, and the position of the last update in that state, from your snapshot endpoint.
 2. The client gets a one-time ticket. `ticket.Handler` asks your `authenticate` function who the user is, and your `ticket.Store` keeps the ticket.
-3. The client opens the WebSocket with the ticket and subscribes with the position. `ticket.Redeemer` redeems the ticket for the socket handler. The server checks the topic with your `Access`, and replays the missed events from your `History`.
-4. Your source reads each new event from the database and calls `server.Publish`. The server sends it to every subscriber of its topic, on this instance.
+3. The client opens the WebSocket with the ticket and subscribes with the position. `ticket.Redeemer` redeems the ticket for the socket handler. The server checks the topic with your `Access`, and replays the missed updates from your `History`.
+4. Your source reads each new event from the database, and calls `server.Publish` with an update for it. The server sends the update to every subscriber of its topic, on this instance.
 
-Each instance runs its own push server, and each source reads every event. So an event reaches the subscribers on every instance, and the load balancer needs no sticky sessions. The load balancer reads the health check, which fails when a drain starts.
+Each instance runs its own push server, and each source reads every event. So each update reaches the subscribers on every instance, and the load balancer needs no sticky sessions. The load balancer reads the health check, which fails when a drain starts.
 
 ## What a Project Implements
 
 | Part | Job |
 | --- | --- |
-| `History` | Returns the events of a topic after a position, with a limit. Returns `ErrReplayUnavailable` when it cannot return all of them |
+| `History` | Returns the updates of a topic after a position, with a limit. Returns `ErrReplayUnavailable` when it cannot return all of them |
 | `Access` | Says whether a user can subscribe to a topic |
 | `ticket.Store` | Issues and redeems one-time tickets. With more than one instance, all instances must share the store. `store.NewMemory` suits tests and one instance |
-| A source | Calls `server.Publish` for each new event, in position order, with no gap |
-| A snapshot endpoint | Returns the state of a topic and the position of the last event in that state |
+| A source | Calls `server.Publish` with an update for each new event, in position order, with no gap |
+| A snapshot endpoint | Returns the state of a topic and the position of the last update in that state |
 
 ## Use
 
@@ -108,10 +108,10 @@ httpServer.Shutdown(ctx)
 - `SocketHandler` also takes a `push.AuthenticateFunc`. A project with its own handshake, for example a cookie on the same site, gives its own function and needs no tickets.
 - `http.Server.Shutdown` does not wait for WebSockets, so call `Drain` first.
 
-## Events
+## Updates
 
 ```go
-type Event struct {
+type Update struct {
 	Topic     string
 	Key       string
 	Position  string
@@ -123,8 +123,8 @@ type Event struct {
 | Field | Rule |
 | --- | --- |
 | `Topic` | The name of the stream that a client subscribes to, for example `account-123` |
-| `Position` | Must sort as text in the order of the events of its topic. The server and the client compare positions as text. Pad numbers to a fixed width, for example a transaction ID and a sequence of 20 digits each |
-| `Key` | In the send queue of a slow client, a new message replaces the older message with the same key. Set a key only when each message holds the full state of an entity. Leave it empty for events that hold a change, such as `MoneyDeposited`: then a slow client gets every event or a `4002` close |
+| `Position` | Must sort as text in the order of the updates of its topic. The server and the client compare positions as text. Pad numbers to a fixed width, for example a transaction ID and a sequence of 20 digits each |
+| `Key` | In the send queue of a slow client, a new update replaces the older update with the same key. Set a key only when each update holds the full state of an entity. Leave it empty for updates that hold a change, for example the update for a domain event `MoneyDeposited`: then a slow client gets every update or a `4002` close |
 | `CreatedAt` | The time of the change. The push latency metric counts from it |
 | `Data` | The JSON that the client gets |
 
@@ -132,15 +132,15 @@ A source must not skip an event. With Postgres, read only the events of finished
 
 ## Replays
 
-The server keeps the recent events of each topic. A replay reads the recent events first, and reads `History` only when they cannot answer:
+The server keeps the recent updates of each topic. A replay reads the recent updates first, and reads `History` only when they cannot answer:
 
 | Case | Answer |
 | --- | --- |
-| The recent events hold every event of the topic after the cursor | A replay from the recent events, with no database call |
-| The recent events dropped an event of the topic after the cursor | `resync`. The recent events still hold `MaxReplayEvents` events after the dropped one, so the gap is too large for any replay |
-| The recent events hold no event of the topic, or their oldest event is after the cursor | A `History` call. At most `MaxConcurrentReplays` calls run at the same time on one instance |
+| The recent updates hold every update of the topic after the cursor | A replay from the recent updates, with no database call |
+| The recent updates dropped an update of the topic after the cursor | `resync`. The recent updates still hold `MaxReplayUpdates` updates after the dropped one, so the gap is too large for any replay |
+| The recent updates hold no update of the topic, or their oldest update is after the cursor | A `History` call. At most `MaxConcurrentReplays` calls run at the same time on one instance |
 
-The recent events are the events that the server published since the instance started: at most `MaxReplayEvents` for each topic, and `MaxRecentEvents` over all topics. The server trusts the source: each topic must get every one of its events, in position order. After a deploy, most clients reconnect within seconds, so most of their replays come from the recent events.
+The recent updates are the updates that the server published since the instance started: at most `MaxReplayUpdates` for each topic, and `MaxRecentUpdates` over all topics. The server trusts the source: each topic must get every one of its updates, in position order. After a deploy, most clients reconnect within seconds, so most of their replays come from the recent updates.
 
 A replay that waits longer than `ReplayTimeout` for a free `History` slot closes the connection with `1013`. The client then reconnects with backoff. So the replays of a reconnect storm wait in a queue, and the database gets at most `MaxConcurrentReplays` calls at the same time.
 
@@ -153,8 +153,8 @@ From the client:
 | Message | Purpose |
 | --- | --- |
 | `{"type":"ping","id":7}` | Heartbeat. The server answers with a `pong` that has the same `id` |
-| `{"type":"subscribe","topic":"account-123","after":"..."}` | Send the events after the position, then the live events. `after` is necessary |
-| `{"type":"unsubscribe","topic":"account-123"}` | Stop the events of the topic |
+| `{"type":"subscribe","topic":"account-123","after":"..."}` | Send the updates after the position, then the live updates. `after` is necessary |
+| `{"type":"unsubscribe","topic":"account-123"}` | Stop the updates of the topic |
 
 From the server:
 
@@ -162,8 +162,8 @@ From the server:
 | --- | --- |
 | `{"type":"welcome","instance":"a","connection":"...","heartbeat_ms":25000,"auth_expires_at":"..."}` | The first message of each connection |
 | `{"type":"pong","id":7}` | The answer to a `ping` |
-| `{"type":"subscribed","topic":"account-123","replayed":3}` | The replayed events and then the live events follow |
-| `{"type":"event","topic":"account-123","position":"...","data":{...}}` | One event |
+| `{"type":"subscribed","topic":"account-123","replayed":3}` | The replayed updates and then the live updates follow |
+| `{"type":"update","topic":"account-123","position":"...","data":{...}}` | One update |
 | `{"type":"resync","topic":"account-123"}` | The server cannot replay the gap. Load a snapshot and subscribe again |
 | `{"type":"error","topic":"account-123","code":"forbidden"}` | Codes: `forbidden`, `missing_after`, `replay_failed`, `bad_message`, `unknown_type` |
 
@@ -188,9 +188,9 @@ Close codes:
 - Send a `ping` every `heartbeat_ms`. When a ping has no `pong` by the next ping, drop the socket and reconnect. The browser cannot see protocol ping frames, so the ping must be a message.
 - Reconnect with exponential backoff and full jitter, with a maximum delay of about 30 s. Use the delays of the close code table.
 - Treat a handshake that fails as a close, for example a 503 from an instance that is full or that drains. Reconnect with backoff.
-- Reconnect at once on the `online` event, and when the tab becomes visible.
+- Reconnect at once when the browser goes online, and when the tab becomes visible.
 - Load the snapshot of a topic, then subscribe with `after` set to the position of the snapshot.
-- Keep a cursor for each topic: the position of the last event. Ignore an event whose position is not after the cursor. Subscribe with the cursor after each reconnect.
+- Keep a cursor for each topic: the position of the last update. Ignore an update whose position is not after the cursor. Subscribe with the cursor after each reconnect.
 - On `resync`, load a new snapshot and subscribe again.
 
 ## Settings
@@ -204,8 +204,8 @@ Close codes:
 | `AuthTTL` | 15 min | The longest auth of one connection. A shorter `Auth.ExpiresAt` wins |
 | `MaxAge` | 30 min | The age at which a connection closes, minus a random value of up to 20 % |
 | `SendQueueSize` | 256 | The messages that can wait for one connection |
-| `MaxReplayEvents` | 200 | The largest replay. A larger gap gets `resync`. The recent events hold at most this number of events for each topic |
-| `MaxRecentEvents` | 10,000 | The published events, over all topics, that the server keeps for replays. 0 keeps none |
+| `MaxReplayUpdates` | 200 | The largest replay. A larger gap gets `resync`. The recent updates hold at most this number of updates for each topic |
+| `MaxRecentUpdates` | 10,000 | The published updates, over all topics, that the server keeps for replays. 0 keeps none |
 | `MaxConcurrentReplays` | 8 | The `History` calls that run at the same time on one instance |
 | `ReplayTimeout` | 5 s | The longest time for one replay: the wait for a slot and the `History` call |
 | `WriteTimeout` | 10 s | The longest time for one write to a socket |
@@ -221,11 +221,11 @@ Rules for the settings:
 
 | Rule | Why |
 | --- | --- |
-| `MaxReplayEvents` must be smaller than `SendQueueSize` | A replay goes into the send queue at once. `NewServer` checks this rule |
-| `MaxReplayEvents` must be larger than the events of one topic during one snapshot load | Otherwise a client that loads a snapshot is behind again before it subscribes, and gets `resync` again and again |
+| `MaxReplayUpdates` must be smaller than `SendQueueSize` | A replay goes into the send queue at once. `NewServer` checks this rule |
+| `MaxReplayUpdates` must be larger than the updates of one topic during one snapshot load | Otherwise a client that loads a snapshot is behind again before it subscribes, and gets `resync` again and again |
 | `HeartbeatInterval` must be shorter than the shortest idle timeout on the path | A proxy closes a quiet connection. AWS ALB and nginx use 60 s by default |
-| `MaxConnections` times the memory of one connection must fit in the instance | A load test measured about 40 KB for each idle connection. Measure it with your own events |
-| `MaxRecentEvents` times the size of an event must fit in the memory of the instance | The server keeps the encoded events until newer events replace them |
+| `MaxConnections` times the memory of one connection must fit in the instance | A load test measured about 40 KB for each idle connection. Measure it with your own updates |
+| `MaxRecentUpdates` times the size of an update must fit in the memory of the instance | The server keeps the encoded updates until newer updates replace them |
 | `DrainDelay` must be longer than the time in which the load balancer sees a failed health check | Otherwise new connections arrive while the instance closes the old ones |
 
 ## Metrics
@@ -239,8 +239,8 @@ Rules for the settings:
 | `connections_refused` | Handshakes that `SocketHandler` refused because the instance was full |
 | `connections_closed` | Closes by cause, for example `server_4002`, `client_1001`, `write_failed` |
 | `messages_sent`, `messages_replaced` | Messages written to sockets, and messages that a newer message with the same key replaced |
-| `events_replayed`, `resyncs` | Events in replays, and `resync` answers |
-| `replays_from_recent_events`, `replays_from_history` | Replays that the recent events answered, and replays that called `History` |
+| `updates_replayed`, `resyncs` | Updates in replays, and `resync` answers |
+| `replays_from_recent_updates`, `replays_from_history` | Replays that the recent updates answered, and replays that called `History` |
 | `push_latency` | Messages by the time from `CreatedAt` to the socket write |
 | `send_queue_longest` | The longest send queue now |
 
@@ -262,7 +262,7 @@ flowchart TB
     subgraph pushPkg["push"]
         server["Server"]
         settings["Settings"]
-        event["Event"]
+        update["Update"]
         history(["History"])
         access(["Access"])
         auth["Auth<br/>ErrUnauthenticated"]
@@ -279,7 +279,7 @@ flowchart TB
         queue["Queue"]
     end
     subgraph recentPkg["push/internal/recent"]
-        recentEvents["Events"]
+        recentUpdates["Updates"]
     end
 
     source -->|Publish| server
@@ -288,13 +288,13 @@ flowchart TB
     storeAdapter -->|implements| store
     authenticate --> auth
     server --> settings
-    server --> event
+    server --> update
     server --> history
     server --> access
     server --> auth
     server -->|one for each connection| queue
-    server -->|last events for replays| recentEvents
-    history --> event
+    server -->|last updates for replays| recentUpdates
+    history --> update
     handler --> store
     handler --> auth
     redeemer --> store
@@ -304,7 +304,7 @@ flowchart TB
 
     classDef lib fill:#dbeafe,stroke:#1d4ed8,color:#111827
     classDef yours fill:#fef3c7,stroke:#b45309,color:#111827
-    class server,settings,event,history,access,auth,handler,redeemer,store,memory,queue,recentEvents lib
+    class server,settings,update,history,access,auth,handler,redeemer,store,memory,queue,recentUpdates lib
     class source,historyAdapter,accessAdapter,storeAdapter,authenticate yours
 ```
 
@@ -318,10 +318,10 @@ flowchart LR
     connection["connection<br/>one socket"]
     client["client<br/>auth, reconnect, slow mode"]
     subscription["subscription<br/>cursor of one topic"]
-    recent["recent.Events<br/>last events of each topic"]
-    delivery["delivery<br/>an event and its frame"]
+    recent["recent.Updates<br/>last updates of each topic"]
+    delivery["delivery<br/>an update and its frame"]
     message["serverMessage<br/>clientMessage, frame"]
-    event["Event"]
+    update["Update"]
     history(["History"])
     access(["Access"])
     queue["send.Queue"]
@@ -329,19 +329,19 @@ flowchart LR
     server -->|deliver, close| connection
     connection -->|join, leave, replay| server
     server -->|Add, After| recent
-    server -->|EventsAfter when the recent events cannot answer| history
-    server -->|one for each published event| delivery
+    server -->|UpdatesAfter when the recent updates cannot answer| history
+    server -->|one for each published update| delivery
     connection --> client
     connection -->|CanSubscribe| access
     connection --> subscription
     connection --> queue
     connection --> message
     subscription --> delivery
-    delivery --> event
+    delivery --> update
     delivery --> message
 ```
 
 - `Server` and `connection` use the private fields and methods of each other, so they stay in one package.
-- `Server` encodes each published event one time, as a `delivery`. Every subscription and the recent events get the same `delivery`, so a fan-out to many connections encodes nothing again.
-- A `subscription` puts the replay and the live events of one topic in position order. Then the `connection` puts them in its send queue, and only its write loop writes to the socket.
+- `Server` encodes each published update one time, as a `delivery`. Every subscription and the recent updates get the same `delivery`, so a fan-out to many connections encodes nothing again.
+- A `subscription` puts the replay and the live updates of one topic in position order. Then the `connection` puts them in its send queue, and only its write loop writes to the socket.
 - `Server` and `connection` also read `Settings` and write `metrics`. These arrows are not in the diagram, because every part has them.

@@ -94,7 +94,7 @@ func (c *connection) run() {
 
 func (c *connection) deliver(d delivery) {
 	c.mu.Lock()
-	s := c.subscriptions[d.event.Topic]
+	s := c.subscriptions[d.update.Topic]
 	c.mu.Unlock()
 
 	if s != nil {
@@ -181,7 +181,7 @@ func (c *connection) subscribe(topic string, after string) {
 	}
 
 	s := newSubscription(after, func(d delivery) error {
-		return c.sendFrame(topic+" "+d.event.Key, d.frame)
+		return c.sendFrame(topic+" "+d.update.Key, d.frame)
 	})
 
 	c.mu.Lock()

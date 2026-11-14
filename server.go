@@ -25,9 +25,9 @@ type Server struct {
 	metrics  *metrics
 	logger   *slog.Logger
 
-	recentEvents *recent.Events[delivery]
-	replaySlots  chan struct{}
-	admitted     atomic.Int64
+	recentUpdates *recent.Updates[delivery]
+	replaySlots   chan struct{}
+	admitted      atomic.Int64
 
 	draining atomic.Bool
 
@@ -42,15 +42,15 @@ func NewServer(history History, access Access, settings Settings, logger *slog.L
 	}
 
 	s := &Server{
-		history:      history,
-		access:       access,
-		settings:     settings,
-		metrics:      newMetrics(),
-		logger:       logger,
-		recentEvents: recent.NewEvents[delivery](settings.MaxRecentEvents, settings.MaxReplayEvents),
-		replaySlots:  make(chan struct{}, settings.MaxConcurrentReplays),
-		connections:  make(map[*connection]struct{}),
-		topics:       make(map[string]map[*connection]struct{}),
+		history:       history,
+		access:        access,
+		settings:      settings,
+		metrics:       newMetrics(),
+		logger:        logger,
+		recentUpdates: recent.NewUpdates[delivery](settings.MaxRecentUpdates, settings.MaxReplayUpdates),
+		replaySlots:   make(chan struct{}, settings.MaxConcurrentReplays),
+		connections:   make(map[*connection]struct{}),
+		topics:        make(map[string]map[*connection]struct{}),
 	}
 
 	s.metrics.track("connections_open", func() any { return s.OpenConnections() })
@@ -157,29 +157,29 @@ func (s *Server) Draining() bool {
 	return s.draining.Load()
 }
 
-func (s *Server) Publish(e Event) {
-	d, err := newDelivery(e)
+func (s *Server) Publish(u Update) {
+	d, err := newDelivery(u)
 	if err != nil {
-		s.logger.Error("encode event", "topic", e.Topic, "position", e.Position, "error", err)
+		s.logger.Error("encode update", "topic", u.Topic, "position", u.Position, "error", err)
 		return
 	}
 
-	// the recent events get the event before the subscribers do: a subscription that joins between the two then finds it in the replay
-	s.recentEvents.Add(e.Topic, e.Position, d)
+	// the recent updates get the update before the subscribers do: a subscription that joins between the two then finds it in the replay
+	s.recentUpdates.Add(u.Topic, u.Position, d)
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	for c := range s.topics[e.Topic] {
+	for c := range s.topics[u.Topic] {
 		c.deliver(d)
 	}
 }
 
 // replay returns errReplayBusy when no History slot is free before the replay timeout.
 func (s *Server) replay(ctx context.Context, topic, after string) ([]delivery, error) {
-	held, err := s.recentEvents.After(topic, after)
+	held, err := s.recentUpdates.After(topic, after)
 	if err == nil {
-		s.metrics.replayedFromRecentEvents(len(held))
+		s.metrics.replayedFromRecentUpdates(len(held))
 		return held, nil
 	}
 	if errors.Is(err, recent.ErrGapTooLarge) {
@@ -196,21 +196,21 @@ func (s *Server) replay(ctx context.Context, topic, after string) ([]delivery, e
 		return nil, errReplayBusy
 	}
 
-	events, err := s.history.EventsAfter(ctx, topic, after, s.settings.MaxReplayEvents)
+	updates, err := s.history.UpdatesAfter(ctx, topic, after, s.settings.MaxReplayUpdates)
 	if err != nil {
 		return nil, err
 	}
 
-	s.metrics.replayedFromHistory(len(events))
-	return s.deliveries(events), nil
+	s.metrics.replayedFromHistory(len(updates))
+	return s.deliveries(updates), nil
 }
 
-func (s *Server) deliveries(events []Event) []delivery {
-	result := make([]delivery, 0, len(events))
-	for _, e := range events {
-		d, err := newDelivery(e)
+func (s *Server) deliveries(updates []Update) []delivery {
+	result := make([]delivery, 0, len(updates))
+	for _, u := range updates {
+		d, err := newDelivery(u)
 		if err != nil {
-			s.logger.Error("encode event", "topic", e.Topic, "position", e.Position, "error", err)
+			s.logger.Error("encode update", "topic", u.Topic, "position", u.Position, "error", err)
 			continue
 		}
 		result = append(result, d)
