@@ -48,9 +48,13 @@ export interface Socket {
 export interface ConnectionOptions {
   /** The WebSocket endpoint, for example /api/ws. A relative URL resolves against the page. */
   url: string
-  /** Returns a one-time ticket, or null when the user is signed out. A thrown error makes the connection try again later. */
-  ticket: () => Promise<string | null>
-  createSocket?: (url: string) => Socket
+  /**
+   * Returns the bearer token of the user, or null when the user is signed out. A thrown error makes the connection try
+   * again later. Leave it out when the server renders the page on the same site as the socket: the browser then sends
+   * the session cookie.
+   */
+  token?: () => Promise<string | null>
+  createSocket?: (url: string, protocols: string[]) => Socket
   onStatus?: (status: Status) => void
   onLog?: (text: string) => void
 }
@@ -88,11 +92,13 @@ interface ServerMessage {
 
 const openState = 1
 const noPong = 4900
+const protocol = 'push.v1'
 
 const serverClose = {
   serviceRestart: 1012,
   maxAge: 4000,
   authExpired: 4001,
+  unauthenticated: 4004,
 }
 
 const closeMeanings = new Map<number, string>([
@@ -108,6 +114,7 @@ const closeMeanings = new Map<number, string>([
   [4001, 'auth expired'],
   [4002, 'send queue full: the client reads too slowly'],
   [4003, 'heartbeat missed'],
+  [4004, 'unauthenticated: the user must sign in again'],
   [noPong, 'client: no pong'],
 ])
 
@@ -117,7 +124,7 @@ const healthyAfter = 10_000
 const loadRetryDelay = 2000
 
 export function createConnection(options: ConnectionOptions): Connection {
-  const createSocket = options.createSocket ?? ((url: string): Socket => new WebSocket(url))
+  const createSocket = options.createSocket ?? ((url: string, protocols: string[]): Socket => new WebSocket(url, protocols))
   const onStatus = options.onStatus ?? (() => {})
   const log = options.onLog ?? (() => {})
 
@@ -209,25 +216,29 @@ export function createConnection(options: ConnectionOptions): Connection {
     if (state === 'stopped' || state === 'signed-out') return
     setState('connecting')
 
-    let ticket: string | null
-    try {
-      ticket = await options.ticket()
-    } catch (error) {
-      log(`ticket request failed: ${messageOf(error)}`)
-      return retryLater(backoff())
-    }
+    const protocols = [protocol]
+    if (options.token) {
+      let token: string | null
+      try {
+        token = await options.token()
+      } catch (error) {
+        log(`token request failed: ${messageOf(error)}`)
+        return retryLater(backoff())
+      }
 
-    if (state !== 'connecting') return
-    if (ticket === null) {
-      log('the user is signed out: no reconnect')
-      return setState('signed-out')
+      if (state !== 'connecting') return
+      if (token === null) {
+        log('the user is signed out: no reconnect')
+        return setState('signed-out')
+      }
+      // a browser cannot set the Authorization header on a WebSocket handshake, so the token goes as a protocol
+      protocols.push(`bearer.${base64url(token)}`)
     }
 
     const url = socketURL(options.url)
-    url.searchParams.set('ticket', ticket)
     if (connectedBefore) url.searchParams.set('reconnect', '1')
 
-    const current = createSocket(url.toString())
+    const current = createSocket(url.toString(), protocols)
     socket = current
     current.addEventListener('message', (message) => {
       if (current === socket) receive(message.data)
@@ -406,6 +417,9 @@ export function createConnection(options: ConnectionOptions): Connection {
         return retryLater(Math.random() * 1000)
       case serverClose.authExpired:
         return retryLater(0)
+      case serverClose.unauthenticated:
+        log('the server refused the credentials: no reconnect')
+        return setState('signed-out')
       case serverClose.serviceRestart:
         return retryLater(Math.random() * 3000)
       default:
@@ -488,6 +502,12 @@ function socketURL(url: string) {
   if (result.protocol === 'http:') result.protocol = 'ws:'
   if (result.protocol === 'https:') result.protocol = 'wss:'
   return result
+}
+
+function base64url(text: string) {
+  let binary = ''
+  for (const byte of new TextEncoder().encode(text)) binary += String.fromCharCode(byte)
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
 }
 
 function closeMeaning(code: number) {

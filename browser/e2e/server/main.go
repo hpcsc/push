@@ -20,8 +20,6 @@ import (
 	"time"
 
 	"github.com/hpcsc/push"
-	"github.com/hpcsc/push/ticket"
-	"github.com/hpcsc/push/ticket/store"
 )
 
 func main() {
@@ -47,10 +45,9 @@ func run() error {
 	}
 	counters.publish = server.Publish
 
-	tickets := store.NewMemory(time.Minute)
 	mux := http.NewServeMux()
-	mux.Handle("POST /tickets", ticket.Handler(tickets, authenticate, logger))
-	mux.Handle("GET /ws", server.SocketHandler(ticket.Redeemer(tickets)))
+	mux.Handle("GET /ws", server.SocketHandler(push.Bearer(verify)))
+	mux.Handle("GET /cookie/ws", server.SocketHandler(push.Cookie("session", verify)))
 	mux.HandleFunc("GET /topics/{topic}", counters.showSnapshot)
 	mux.HandleFunc("POST /topics/{topic}/updates", counters.addUpdates)
 
@@ -75,14 +72,14 @@ func run() error {
 	return nil
 }
 
-// authenticate takes the user from the X-User header, so that a test can sign in as anyone, or as no one.
-func authenticate(r *http.Request) (push.Auth, error) {
-	user := r.Header.Get("X-User")
-	if user == "" {
+// verify takes the token or the session as the name of the user, so that a test can sign in as anyone. It refuses
+// the credential "revoked".
+func verify(_ context.Context, credential string) (push.Auth, error) {
+	if credential == "revoked" {
 		return push.Auth{}, push.ErrUnauthenticated
 	}
 
-	return push.Auth{User: user}, nil
+	return push.Auth{User: credential}, nil
 }
 
 type access struct{}

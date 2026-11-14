@@ -21,7 +21,7 @@ afterEach(() => {
 
 function startCounter() {
   const server = createFakeServer()
-  const connection = createConnection({ url: '/api/ws', ticket: async () => 'ticket-1', createSocket: server.createSocket })
+  const connection = createConnection({ url: '/api/ws', createSocket: server.createSocket })
   onTestFinished(() => connection.stop())
 
   const hook = renderHook(() =>

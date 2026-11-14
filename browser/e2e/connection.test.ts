@@ -1,17 +1,31 @@
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
-import { createConnection, ticketEndpoint } from '../src/index.js'
-import type { Connection, Status, TopicView } from '../src/index.js'
+import { createConnection } from '../src/index.js'
+import type { Connection, ConnectionOptions, Socket, Status, TopicView } from '../src/index.js'
 import { startServer } from './server.js'
 import type { Counter } from './server.js'
 
 type Server = Awaited<ReturnType<typeof startServer>>
 
-function connect(server: Server, user?: string) {
+/** Connects with the bearer token, which the test server takes as the name of the user. */
+function connect(server: Server, token: string) {
+  return open({ url: server.socketURL, token: async () => token })
+}
+
+/** Connects with the session cookie, which the test server takes as the name of the user, or with no cookie. */
+function connectWithCookie(server: Server, session?: string) {
+  const headers: Record<string, string> = session === undefined ? {} : { Cookie: `session=${session}` }
+  return open({
+    url: server.cookieSocketURL,
+    // the WebSocket of Node takes headers, so the test can send the cookie that a browser sends by itself
+    createSocket: (url, protocols): Socket => new WebSocket(url, { protocols, headers } as unknown as string[]),
+  })
+}
+
+function open(options: Pick<ConnectionOptions, 'url' | 'token' | 'createSocket'>) {
   const statuses: Status[] = []
   const logs: string[] = []
   const connection = createConnection({
-    url: server.socketURL,
-    ticket: ticketEndpoint(`${server.url}/tickets`, user === undefined ? {} : { headers: { 'X-User': user } }),
+    ...options,
     onStatus: (status) => statuses.push(status),
     onLog: (text) => logs.push(text),
   })
@@ -125,9 +139,31 @@ describe('createConnection against the Go server', () => {
     await vi.waitFor(() => expect(secret.state()).toBe('forbidden'))
   })
 
-  it('stays signed out when the ticket endpoint refuses the request', async () => {
+  it('stays signed out when the server refuses the token', async () => {
     const server = await startServer()
-    const { connection, statuses } = connect(server)
+    const { connection, statuses, logs } = connect(server, 'revoked')
+
+    connection.start()
+
+    await vi.waitFor(() => expect(statuses.at(-1)?.state).toBe('signed-out'))
+    expect(logs).toContain('closed with 4004 (unauthenticated: the user must sign in again): sign in first')
+  })
+
+  it('gets the live updates of a topic with the session cookie and no token', async () => {
+    const server = await startServer()
+    const { connection } = connectWithCookie(server, 'alice')
+    const counter = watchCounter(connection, server, 'counter:1')
+
+    connection.start()
+    await vi.waitFor(() => expect(counter.state()).toBe('live'))
+    await server.publish('counter:1', 2)
+
+    await vi.waitFor(() => expect(counter.counts).toEqual([1, 2]))
+  })
+
+  it('stays signed out when the socket has no session cookie', async () => {
+    const server = await startServer()
+    const { connection, statuses } = connectWithCookie(server)
 
     connection.start()
 

@@ -10,4 +10,3 @@ export type {
   TopicState,
   TopicView,
 } from './connection.js'
-export { ticketEndpoint } from './ticket.js'

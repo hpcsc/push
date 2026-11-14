@@ -24,7 +24,10 @@ export async function startServer(...flags: string[]) {
 
   return {
     url,
+    /** Authenticates a socket by its bearer token. */
     socketURL: `${url.replace(/^http/, 'ws')}/ws`,
+    /** Authenticates a socket by its session cookie. */
+    cookieSocketURL: `${url.replace(/^http/, 'ws')}/cookie/ws`,
 
     async publish(topic: string, count = 1) {
       const response = await fetch(`${url}/topics/${encodeURIComponent(topic)}/updates?count=${count}`, { method: 'POST' })

@@ -25,7 +25,6 @@ function startConnection(options: Partial<ConnectionOptions> = {}) {
   const statuses: Status[] = []
   const connection = createConnection({
     url: '/api/ws',
-    ticket: async () => 'ticket-1',
     createSocket: server.createSocket,
     onStatus: (status) => statuses.push(status),
     ...options,
@@ -55,15 +54,23 @@ async function settle() {
 
 describe('createConnection', () => {
   describe('start', () => {
-    it('opens the socket at the URL with the ticket from the ticket function', async () => {
-      const { server } = startConnection({ url: '/api/ws', ticket: async () => 'abc' })
+    it('opens the socket at the URL with only the push protocol when it has no token function', async () => {
+      const { server } = startConnection({ url: '/api/ws' })
       await settle()
 
-      expect(server.latest().url.href).toBe('ws://localhost:8080/api/ws?ticket=abc')
+      expect(server.latest().url.href).toBe('ws://localhost:8080/api/ws')
+      expect(server.latest().protocols).toEqual(['push.v1'])
     })
 
-    it('stays signed out when the ticket function returns null', async () => {
-      const { server, statuses } = startConnection({ ticket: async () => null })
+    it('offers the token from the token function as a bearer protocol in base64url', async () => {
+      const { server } = startConnection({ token: async () => '???~' })
+      await settle()
+
+      expect(server.latest().protocols).toEqual(['push.v1', 'bearer.Pz8_fg'])
+    })
+
+    it('stays signed out when the token function returns null', async () => {
+      const { server, statuses } = startConnection({ token: async () => null })
       await settle()
 
       await vi.advanceTimersByTimeAsync(60_000)
@@ -72,11 +79,11 @@ describe('createConnection', () => {
       expect(statuses.at(-1)?.state).toBe('signed-out')
     })
 
-    it('tries again after the first backoff of at most 500 ms when the ticket function fails', async () => {
+    it('tries again after the first backoff of at most 500 ms when the token function fails', async () => {
       vi.spyOn(Math, 'random').mockReturnValue(1)
       let calls = 0
       const { server } = startConnection({
-        ticket: async () => {
+        token: async () => {
           calls++
           if (calls === 1) throw new Error('HTTP 502')
           return 'abc'
@@ -208,9 +215,9 @@ describe('createConnection', () => {
       expect(server.latest().url.searchParams.get('reconnect')).toBe('1')
     })
 
-    it('gets a new ticket and reconnects at once after the close code 4001', async () => {
-      let tickets = 0
-      const { server } = startConnection({ ticket: async () => `ticket-${++tickets}` })
+    it('gets a new token and reconnects at once after the close code 4001', async () => {
+      let tokens = 0
+      const { server } = startConnection({ token: async () => `token-${++tokens}` })
       await settle()
       server.latest().receive(welcome)
 
@@ -218,7 +225,18 @@ describe('createConnection', () => {
       await settle()
 
       expect(server.sockets).toHaveLength(2)
-      expect(server.latest().url.searchParams.get('ticket')).toBe('ticket-2')
+      expect(server.latest().protocols).toEqual(['push.v1', 'bearer.dG9rZW4tMg'])
+    })
+
+    it('stays signed out after the close code 4004', async () => {
+      const { server, statuses } = startConnection()
+      await settle()
+
+      server.latest().closeFromServer(4004)
+      await vi.advanceTimersByTimeAsync(60_000)
+
+      expect(server.sockets).toHaveLength(1)
+      expect(statuses.at(-1)?.state).toBe('signed-out')
     })
 
     it('reconnects at once when the browser comes online while it waits', async () => {

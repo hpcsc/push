@@ -211,7 +211,7 @@ Close codes:
 | `1012` | The instance drains | Wait a random time of up to a few seconds, then reconnect |
 | `1013` | No `History` slot was free before `ReplayTimeout` | Reconnect with backoff |
 | `4000` | The connection reached its maximum age | Wait a random time of up to 1 s, then reconnect |
-| `4001` | The auth expired | Get a new ticket and reconnect at once. Stop when the ticket request returns 401 |
+| `4001` | The auth expired | Reconnect at once, with a new token for an API |
 | `4002` | The send queue is full | Reconnect with backoff |
 | `4003` | No message from the client for two heartbeat intervals | Reconnect with backoff |
 | `4004` | `authenticate` refused the credentials of the handshake | Stop as signed out. Connect again only after the user signs in again |
@@ -220,7 +220,8 @@ Close codes:
 
 The npm package `@hpcsc/push` in [`browser/`](browser/README.md) does all of this. A client that you write yourself must do the same:
 
-- Get a ticket from the ticket endpoint before each connect, and put it in the socket URL.
+- Offer the protocol `push.v1`. For an API, also offer the bearer token as the protocol `bearer.<the token in base64url, with no padding>`, and get a valid token before each connect. With a session cookie, the browser sends the cookie by itself.
+- On `4004`, stop as signed out, and connect again only after the user signs in again.
 - Send a `ping` every `heartbeat_ms`. When a ping has no `pong` by the next ping, drop the socket and reconnect. The browser cannot see protocol ping frames, so the ping must be a message.
 - Reconnect with exponential backoff and full jitter, with a maximum delay of about 30 s. Use the delays of the close code table.
 - Treat a handshake that fails as a close, for example a 503 from an instance that is full or that drains. Reconnect with backoff.

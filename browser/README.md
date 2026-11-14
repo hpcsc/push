@@ -2,7 +2,7 @@
 
 The browser client for the push protocol of the Go module [`github.com/hpcsc/push`](../README.md). It does the work that the protocol asks of a browser client:
 
-- It gets a one-time ticket before each connect.
+- It sends the credentials of the user with each connect: the session cookie, or a bearer token as a WebSocket protocol.
 - It sends a ping at each heartbeat, and drops a socket that gives no pong.
 - It reconnects with exponential backoff and full jitter, and uses the delay of each close code.
 - It reconnects at once when the browser goes online, and when the tab becomes visible.
@@ -11,11 +11,11 @@ The browser client for the push protocol of the Go module [`github.com/hpcsc/pus
 ## Use
 
 ```ts
-import { createConnection, ticketEndpoint } from '@hpcsc/push'
+import { createConnection } from '@hpcsc/push'
 
 const connection = createConnection({
   url: '/api/ws',
-  ticket: ticketEndpoint('/api/push/tickets'),
+  token: () => auth.accessToken(),
   onStatus: (status) => showStatus(status),
 })
 
@@ -28,7 +28,12 @@ connection.subscribe('account-123', {
 connection.start()
 ```
 
-Create one connection for the app, and call `start` after the user signs in. The connection stops by itself when the ticket function returns `null`, and `start` starts it again.
+Create one connection for the app, and call `start` after the user signs in. The connection stops as `signed-out` when the token function returns `null`, or when the server refuses the credentials with `4004`. Call `start` again after the user signs in again.
+
+The server decides how it authenticates a socket, with `push.Cookie` or `push.Bearer`:
+
+- For pages that your server renders on the same site as the socket, leave out `token`. The browser sends the session cookie with the handshake.
+- For an API, give `token`. It returns the access token, and refreshes it when it is about to expire. The client offers the token as the protocol `bearer.<the token in base64url>`, because a browser cannot set the `Authorization` header on a WebSocket handshake.
 
 ## React
 
@@ -53,8 +58,8 @@ function Account({ id }: { id: string }) {
 | Option | Purpose |
 | --- | --- |
 | `url` | The WebSocket endpoint. A relative URL resolves against the page |
-| `ticket` | Returns a one-time ticket, or `null` when the user is signed out. A thrown error makes the connection try again later. `ticketEndpoint(url, init)` sends a POST and treats a 401 as signed out. For a bearer token that the app refreshes, write your own function |
-| `createSocket` | Creates the socket. The default is `new WebSocket(url)`. Tests and demos can give a fake socket, or a socket that simulates a bad network |
+| `token` | Returns the bearer token of the user, or `null` when the user is signed out. A thrown error makes the connection try again later. Leave it out when the session cookie authenticates the socket |
+| `createSocket` | Creates the socket from the URL and the protocols. The default is `new WebSocket(url, protocols)`. Tests and demos can give a fake socket, or a socket that simulates a bad network |
 | `onStatus` | Gets the `Status` of the connection at each change |
 | `onLog` | Gets a line of text for each step, for a debug log |
 
@@ -74,10 +79,10 @@ A connection holds one subscription for each topic. A second `subscribe` to a to
 | Connection state | Meaning |
 | --- | --- |
 | `idle` | Not started |
-| `connecting` | It asks for a ticket, or opens the socket |
+| `connecting` | It gets the token, or opens the socket |
 | `connected` | The server sent `welcome` |
 | `waiting` | It waits for the next try. `Status.retryAt` gives the time |
-| `signed-out` | The ticket function returned `null`. Call `start` after the user signs in |
+| `signed-out` | The token function returned `null`, or the server closed with `4004`. Call `start` after the user signs in again |
 | `stopped` | `stop` closed the connection |
 
 | Topic state | Meaning |

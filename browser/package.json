@@ -1,7 +1,7 @@
 {
   "name": "@hpcsc/push",
   "version": "0.1.0",
-  "description": "Browser client for the push protocol of github.com/hpcsc/push: tickets, heartbeats, reconnects with backoff, and a cursor for each topic",
+  "description": "Browser client for the push protocol of github.com/hpcsc/push: a session cookie or a bearer token, heartbeats, reconnects with backoff, and a cursor for each topic",
   "type": "module",
   "sideEffects": false,
   "exports": {

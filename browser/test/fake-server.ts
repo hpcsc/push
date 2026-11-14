@@ -2,6 +2,7 @@ import type { Socket } from '../src/connection.js'
 
 export interface FakeSocket extends Socket {
   readonly url: URL
+  readonly protocols: string[]
   readyState: number
   /** The messages that the client sent, parsed. */
   readonly sent: Record<string, unknown>[]
@@ -15,12 +16,13 @@ export interface FakeSocket extends Socket {
 export function createFakeServer() {
   const sockets: FakeSocket[] = []
 
-  function createSocket(url: string): Socket {
+  function createSocket(url: string, protocols: string[]): Socket {
     const messageListeners: ((message: { data: unknown }) => void)[] = []
     const closeListeners: ((close: { code: number; reason: string }) => void)[] = []
 
     const socket: FakeSocket = {
       url: new URL(url),
+      protocols,
       readyState: 1,
       sent: [],
       closedWith: null,
