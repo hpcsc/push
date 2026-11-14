@@ -10,41 +10,47 @@ An interactive version of this page is in [`failure-map.html`](failure-map.html)
 
 Each numbered arrow is one interaction point. An arrow to the right is a request of the browser, and an arrow to the left is an answer or a message of the server. The arrows with no number are calls inside one side. The blue boxes come from the module, and the yellow boxes are the code of your project.
 
-### 1. Get a one-time ticket
+### 1. Get the credentials
 
-Browser client → Push server.
+Browser client → Your code.
 
 ```text
-POST /api/push/tickets
-Authorization: Bearer …
-← {"ticket": "C4Z3L7YLNU4FNGUVR6VBPH4KIP"}
+pages that your server renders: the cookie of the sign-in
+← Set-Cookie: session=…; HttpOnly; Secure
+
+an API: the token function of the app
+token() → "eyJhbGciOi…"
 ```
 
-- A browser cannot set headers on the WebSocket handshake. So it first sends its session or token to the ticket endpoint, and gets a ticket.
-- `ticket.Handler` asks your authenticate function who the user is. The ticket store keeps the ticket for 30 s.
-- A `401` means that the user is signed out: the client stops and does not try again.
+- The server reads the credentials with `push.Cookie` or `push.Bearer`, and the client sends what that function reads.
+- With a session cookie, the browser sends the cookie by itself, and the client has no `token` function.
+- With a token, the client calls the `token` function before each connect. `null` means that the user is signed out: the client stops and does not try again. A thrown error makes the client try again with backoff.
 
-Failures at this point: [Ticket or snapshot fails](#the-ticket-or-the-snapshot-request-fails), [Auth expires](#the-auth-expires-on-an-open-socket), [No headers on handshake](#a-browser-cannot-send-a-token-on-the-handshake).
+Failures at this point: [Token or snapshot fails](#the-token-or-the-snapshot-request-fails), [Auth expires](#the-auth-expires-on-an-open-socket), [No headers on handshake](#a-browser-cannot-send-a-token-on-the-handshake).
 
-Code: `ticket/handler.go`, `ticket/store/postgres.go`.
+Code: `browser/src/connection.ts · connect`.
 
 ### 2. Open the WebSocket
 
 Browser client → Push server.
 
 ```text
-GET /api/ws?ticket=C4Z3…&reconnect=1
+GET /api/ws?reconnect=1
 Origin: https://app.example.com
+Cookie: session=…                       (a session cookie)
+Sec-WebSocket-Protocol: push.v1, bearer.ZXlKaGJH…   (an API)
 ← 101 Switching Protocols
+← Sec-WebSocket-Protocol: push.v1
 ```
 
-- The socket handler checks, in this order: a drain (`503`), a full instance (`503`), the ticket (`401`), and the `Origin` header (`403`).
-- The full check comes before the ticket redeem, so a refused client keeps its ticket for another instance.
+- The socket handler checks, in this order: a drain (`503`), a full instance (`503`), an error of `verify` (`500`), and the `Origin` header (`403`).
+- `push.Cookie` or `push.Bearer` gives the credential to your `verify` function. For a refused credential, the handler opens the socket and closes it at once with `4004`, because a page cannot read the status of a refused handshake.
+- The handler selects the protocol `push.v1`. A browser fails a handshake that offers protocols and gets none back.
 - `reconnect=1` marks a reconnect in the metrics.
 
 Failures at this point: [Full instance](#an-instance-gets-more-sockets-than-it-can-carry), [No headers on handshake](#a-browser-cannot-send-a-token-on-the-handshake), [Cross-site socket](#a-page-on-another-site-opens-a-socket-for-the-user).
 
-Code: `server.go · SocketHandler`, `ticket/redeemer.go`.
+Code: `server.go · SocketHandler`, `cookie.go`, `bearer.go`.
 
 ### 3. Welcome
 
@@ -79,7 +85,7 @@ GET /api/accounts/account-123
 - The client keeps that position as the cursor of the topic. It loads a snapshot after welcome for a topic with no cursor, and again after resync.
 - A failed load tries again in 2 s. A `403` marks the topic forbidden.
 
-Failures at this point: [Ticket or snapshot fails](#the-ticket-or-the-snapshot-request-fails), [Snapshot gap](#an-update-lands-between-the-snapshot-and-the-subscription).
+Failures at this point: [Token or snapshot fails](#the-token-or-the-snapshot-request-fails), [Snapshot gap](#an-update-lands-between-the-snapshot-and-the-subscription).
 
 Code: `browser/src/connection.ts · sync`.
 
@@ -216,7 +222,7 @@ close frame  4001 auth expired
 ```
 
 - The server closes with a code that tells the client what to do next. The table at the bottom lists them.
-- The client waits by the code. After `4001`, it gets a new ticket at once. After `4000`, it waits up to 1 s, and after `1012`, up to 3 s.
+- The client waits by the code. After `4001`, it reconnects at once. After `4000`, it waits up to 1 s, and after `1012`, up to 3 s. After `4004`, it stops as signed out.
 - After every other code, it waits with exponential backoff and full jitter, up to 30 s.
 
 Failures at this point: [Silent dead socket](#the-network-dies-without-a-close-frame), [Deploy](#a-deploy-closes-every-socket-of-an-instance), [Load stays on old instances](#the-load-stays-on-old-instances-after-a-scale-out), [Auth expires](#the-auth-expires-on-an-open-socket).
@@ -248,20 +254,20 @@ Points: [10. Heartbeat](#10-heartbeat), [12. Close with a code](#12-close-with-a
 
 Code: `connection.go · watch`, `browser/src/connection.ts · beat`.
 
-#### The ticket or the snapshot request fails
+#### The token or the snapshot request fails
 
 Both are HTTP requests outside the socket, so the client handles their failures itself.
 
 | Stage | Who | What happens |
 | --- | --- | --- |
-| Breaks | Network | The ticket endpoint or the snapshot endpoint answers an error, or the network is down. |
-| Handles | Browser client | A failed ticket request tries again with exponential backoff. A failed snapshot load tries again in 2 s. |
-| Handles | Browser client | A ticket answer of `401` stops the client as signed out. A snapshot answer of `403` marks the topic forbidden. |
+| Breaks | Network | The token function or the snapshot endpoint fails, or the network is down. |
+| Handles | Browser client | A failed token function tries again with exponential backoff. A failed snapshot load tries again in 2 s. |
+| Handles | Browser client | A token function that returns `null` stops the client as signed out. A snapshot answer of `403` marks the topic forbidden. |
 | Recovers | Browser client | After the user signs in again, the app calls `start`, and the client connects. |
 
-Points: [1. Get a one-time ticket](#1-get-a-one-time-ticket), [4. Load the snapshot](#4-load-the-snapshot).
+Points: [1. Get the credentials](#1-get-the-credentials), [4. Load the snapshot](#4-load-the-snapshot).
 
-Code: `browser/src/ticket.ts`, `browser/src/connection.ts · connect, sync`.
+Code: `browser/src/connection.ts · connect, sync`.
 
 ### Delivery
 
@@ -399,8 +405,8 @@ Each idle socket costs about 40 KB in the load test, so an instance needs a ceil
 | Stage | Who | What happens |
 | --- | --- | --- |
 | Breaks | Push server | An instance gets more sockets than its memory can carry. |
-| Handles | Push server | Above `MaxConnections`, the socket handler answers `503` before it redeems the ticket. |
-| Recovers | Browser client | The client treats the failed handshake as a close and backs off. The ticket stays valid, and the load balancer can pick another instance. |
+| Handles | Push server | Above `MaxConnections`, the socket handler answers `503` before it calls `verify`. |
+| Recovers | Browser client | The client treats the failed handshake as a close and backs off. Then the load balancer can pick another instance. |
 
 Points: [2. Open the WebSocket](#2-open-the-websocket).
 
@@ -438,9 +444,9 @@ A socket can live longer than the session that opened it.
 | --- | --- | --- |
 | Breaks | Your code | The session or the token of the user ends while the socket is open. |
 | Handles | Push server | The server sets the end of the auth to the session expiry or `AuthTTL`, whichever comes first, and sends it in `welcome`. At that time it closes with `4001`. |
-| Recovers | Browser client | The client asks for a new ticket at once. A `401` means that the user is signed out, and the client stops. |
+| Recovers | Browser client | The client reconnects at once, with a new token for an API. If the user is signed out, the server refuses the credentials with `4004`, and the client stops. |
 
-Points: [1. Get a one-time ticket](#1-get-a-one-time-ticket), [3. Welcome](#3-welcome), [12. Close with a code](#12-close-with-a-code).
+Points: [1. Get the credentials](#1-get-the-credentials), [3. Welcome](#3-welcome), [12. Close with a code](#12-close-with-a-code).
 
 | Setting | Default | Rule |
 | --- | --- | --- |
@@ -455,17 +461,13 @@ The WebSocket API of the browser has no way to set an Authorization header.
 | Stage | Who | What happens |
 | --- | --- | --- |
 | Breaks | Browser client | The browser cannot put a bearer token on the WebSocket handshake. |
-| Handles | Browser client | The client sends its session or token to the ticket endpoint, and gets a one-time ticket for the socket URL. |
-| Handles | Push server | The socket handler redeems the ticket. One statement deletes and reads it, so a ticket opens one socket only, and it expires after 30 s. |
-| Recovers | Your code | Postgres keeps the tickets, so any instance can redeem them, and the load balancer needs no sticky sessions. |
+| Handles | Browser client | For pages that your server renders, the browser sends the session cookie by itself. For an API, the client offers the token as the protocol `bearer.<base64url>`, next to `push.v1`. |
+| Handles | Push server | `push.Cookie` or `push.Bearer` gives the credential to your `verify` function, and the handler selects `push.v1`. A refused credential gets `4004`, because a page cannot read the status of a refused handshake. |
+| Recovers | Browser client | After `4004`, the client stops as signed out. The app calls `start` after the user signs in again. |
 
-Points: [1. Get a one-time ticket](#1-get-a-one-time-ticket), [2. Open the WebSocket](#2-open-the-websocket).
+Points: [1. Get the credentials](#1-get-the-credentials), [2. Open the WebSocket](#2-open-the-websocket).
 
-| Setting | Default | Rule |
-| --- | --- | --- |
-| `ticket TTL` | 30 s | The second argument of store.NewPostgres |
-
-Code: `ticket/handler.go`, `ticket/redeemer.go`, `ticket/store/postgres.go`.
+Code: `cookie.go`, `bearer.go`, `server.go · SocketHandler`, `browser/src/connection.ts · connect, closed`.
 
 #### A page on another site opens a socket for the user
 
@@ -487,7 +489,7 @@ Code: `server.go · SocketHandler`.
 
 #### A user subscribes to a topic that they cannot read
 
-The ticket says who the user is. Each subscription still needs its own check.
+The cookie or the token says who the user is. Each subscription still needs its own check.
 
 | Stage | Who | What happens |
 | --- | --- | --- |
@@ -530,7 +532,8 @@ The server closes a socket with a code that tells the client what to do next. Co
 | `1012` | Server | The instance drains | Wait a random time of up to 3 s, then reconnect | [Deploy](#a-deploy-closes-every-socket-of-an-instance) |
 | `1013` | Server | No History slot before ReplayTimeout | Reconnect with backoff | [Reconnect storm](#a-reconnect-storm-floods-the-database) |
 | `4000` | Server | The socket reached its maximum age | Wait a random time of up to 1 s, then reconnect | [Load stays on old instances](#the-load-stays-on-old-instances-after-a-scale-out) |
-| `4001` | Server | The auth expired | Get a new ticket and reconnect at once. Stop on a 401 | [Auth expires](#the-auth-expires-on-an-open-socket) |
+| `4001` | Server | The auth expired | Reconnect at once, with a new token for an API | [Auth expires](#the-auth-expires-on-an-open-socket) |
 | `4002` | Server | The send queue is full | Reconnect with backoff, then replay or resync | [Slow client](#a-client-reads-slowly) |
 | `4003` | Server | No message from the client for two heartbeats | Reconnect with backoff | [Silent dead socket](#the-network-dies-without-a-close-frame) |
+| `4004` | Server | verify refused the credentials of the handshake | Stop as signed out | [No headers on handshake](#a-browser-cannot-send-a-token-on-the-handshake) |
 | `4900` | Client | A ping got no pong by the next ping | Drop the socket and reconnect with backoff | [Silent dead socket](#the-network-dies-without-a-close-frame) |

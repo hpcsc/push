@@ -9,15 +9,13 @@
 - deploys that close every connection of an instance
 - clients that send too much
 
-A project gives the module the history of its updates, its access rules and its ticket store. The module does the rest.
+A project gives the module the history of its updates, its access rules, and a function that says who the user of a session or a token is. The module does the rest.
 
 [docs/failures.md](docs/failures.md) shows where the client and the server interact, and how each side handles each failure. [docs/failure-map.html](docs/failure-map.html) is an interactive version of the same page.
 
 | Package | Contents |
 | --- | --- |
 | `github.com/hpcsc/push` | The push server, its settings, and the interfaces that a project implements |
-| `github.com/hpcsc/push/ticket` | One-time tickets for the WebSocket handshake: `ticket.Store`, the ticket endpoint, and the `Redeemer` for the socket handler |
-| `github.com/hpcsc/push/ticket/store` | Two `ticket.Store` types: `store.NewPostgres` for more than one instance, and `store.NewMemory` for tests and one instance |
 | `@hpcsc/push` in [`browser/`](browser/README.md) | The browser client in TypeScript, with a React hook |
 
 ## How the Module Fits Into a Service
@@ -28,51 +26,42 @@ flowchart TB
     lb["Load balancer"]
     subgraph instance["Each instance of your service"]
         subgraph library["push module"]
-            ticketHandler["ticket.Handler"]
-            redeemer["ticket.Redeemer"]
-            socketHandler["SocketHandler"]
+            socketHandler["SocketHandler<br/>with push.Cookie or push.Bearer"]
             healthHandler["HealthHandler and Drain"]
             server["Server<br/>topics, connections, send queues"]
         end
         snapshot["Snapshot endpoint<br/>state and position"]
-        authenticate["authenticate<br/>your session or token"]
-        tickets["store.NewPostgres<br/>or your own ticket.Store"]
+        verify["verify<br/>your session or token"]
         access["Access"]
         history["History"]
         source["Source"]
     end
-    store["Your database<br/>events and tickets"]
+    store["Your database<br/>events"]
 
     browser --> lb
     lb -->|1. GET snapshot| snapshot
-    lb -->|2. POST ticket| ticketHandler
-    lb -->|3. WebSocket for the updates| socketHandler
+    lb -->|2. WebSocket with the cookie or the token| socketHandler
     lb -->|health check| healthHandler
-    ticketHandler --> authenticate
-    ticketHandler -->|Issue| tickets
-    socketHandler --> redeemer
-    redeemer -->|Redeem| tickets
+    socketHandler -->|who is the user| verify
     socketHandler --> server
     server -->|CanSubscribe| access
     server -->|UpdatesAfter| history
     source -->|Publish| server
     snapshot --> store
     history --> store
-    tickets --> store
     store -->|new events| source
 
     classDef lib fill:#dbeafe,stroke:#1d4ed8,color:#111827
     classDef yours fill:#fef3c7,stroke:#b45309,color:#111827
-    class ticketHandler,redeemer,socketHandler,healthHandler,server,tickets lib
-    class snapshot,authenticate,access,history,source yours
+    class socketHandler,healthHandler,server lib
+    class snapshot,verify,access,history,source yours
 ```
 
 The blue boxes come from the module. The yellow boxes are the code of your service.
 
 1. The client loads the state of a topic, and the position of the last update in that state, from your snapshot endpoint.
-2. The client gets a one-time ticket. `ticket.Handler` asks your `authenticate` function who the user is, and your `ticket.Store` keeps the ticket.
-3. The client opens the WebSocket with the ticket and subscribes with the position. `ticket.Redeemer` redeems the ticket for the socket handler. The server checks the topic with your `Access`, and replays the missed updates from your `History`.
-4. Your source reads each new event from the database, and calls `server.Publish` with an update for it. The server sends the update to every subscriber of its topic, on this instance.
+2. The client opens the WebSocket with the session cookie or the bearer token, and subscribes with the position. `push.Cookie` or `push.Bearer` asks your `verify` function who the user is. The server checks the topic with your `Access`, and replays the missed updates from your `History`.
+3. Your source reads each new event from the database, and calls `server.Publish` with an update for it. The server sends the update to every subscriber of its topic, on this instance.
 
 Each instance runs its own push server, and each source reads every event. So each update reaches the subscribers on every instance, and the load balancer needs no sticky sessions. The load balancer reads the health check, which fails when a drain starts.
 
@@ -82,7 +71,7 @@ Each instance runs its own push server, and each source reads every event. So ea
 | --- | --- |
 | `History` | Returns the updates of a topic after a position, with a limit. Returns `ErrReplayUnavailable` when it cannot return all of them |
 | `Access` | Says whether a user can subscribe to a topic |
-| `ticket.Store` | Issues and redeems one-time tickets. With more than one instance, all instances must share the store. `store.NewPostgres` does this with Postgres. Write your own only for another database |
+| A `push.VerifyFunc` | Returns the user of a session ID or a bearer token, and the end of their auth. See [Authentication](#authentication) |
 | A source | Calls `server.Publish` with an update for each new event, in position order, with no gap |
 | A snapshot endpoint | Returns the state of a topic and the position of the last update in that state |
 
@@ -94,8 +83,7 @@ if err != nil {
 	return err
 }
 
-mux.Handle("POST /api/push/tickets", ticket.Handler(tickets, authenticate, logger))
-mux.Handle("GET /api/ws", server.SocketHandler(ticket.Redeemer(tickets)))
+mux.Handle("GET /api/ws", server.SocketHandler(push.Cookie("session", verifySession)))
 mux.Handle("GET /healthz", server.HealthHandler())
 expvar.Publish("push", server.Metrics())
 
@@ -106,9 +94,7 @@ server.Drain(ctx)
 httpServer.Shutdown(ctx)
 ```
 
-- `tickets` is a `ticket.Store`, for example `store.NewPostgres` (see [Tickets in Postgres](#tickets-in-postgres)), or `store.NewMemory(30 * time.Second)` in a test.
-- `authenticate` is a `push.AuthenticateFunc`: a `func(*http.Request) (push.Auth, error)`. It returns the user of the request and the end of their auth, for example the expiry of the session. For a request without valid credentials, it returns `push.ErrUnauthenticated`, and the handler answers 401. Another error gives 500.
-- `SocketHandler` also takes a `push.AuthenticateFunc`. [Authentication](#authentication) shows the two functions that the module makes, for a session cookie and for a bearer token. With them, a project needs no tickets.
+- `verifySession` is a `push.VerifyFunc`. It returns the user of a session ID and the end of their auth, for example the expiry of the session. For an API, give `push.Bearer(verifyToken)` instead. [Authentication](#authentication) shows both.
 - `http.Server.Shutdown` does not wait for WebSockets, so call `Drain` first.
 
 ## Authentication
@@ -125,21 +111,6 @@ httpServer.Shutdown(ctx)
 - For a refused credential, the server opens the socket and closes it at once with `4004`. A page cannot read the status of a refused handshake, so a `401` looks like a network failure to the client.
 - With the cookie, `SocketHandler` accepts only a page on the host of the request or on `Settings.OriginPatterns`. So a page on another site cannot open a socket with the cookie of the user.
 - For another kind of handshake, write your own `push.AuthenticateFunc`.
-
-## Tickets in Postgres
-
-```go
-db := stdlib.OpenDBFromPool(pool) // with pgx. store.NewPostgres takes a database/sql handle of any Postgres driver
-tickets := store.NewPostgres(db, 30*time.Second)
-
-// on a schedule, for example each minute
-deleted, err := tickets.DeleteExpired(ctx)
-```
-
-- Add `store.PostgresSchema` to the migrations of your project. It creates the table `push_tickets`.
-- `Redeem` deletes and reads a ticket in one statement, so two instances cannot both redeem it.
-- The clock of the database decides when a ticket expires, so the clocks of the instances do not matter.
-- `Redeem` refuses an expired ticket also before `DeleteExpired` deletes it. `DeleteExpired` only keeps the table small.
 
 ## Updates
 
@@ -200,7 +171,7 @@ From the server:
 | `{"type":"resync","topic":"account-123"}` | The server cannot replay the gap. Load a snapshot and subscribe again |
 | `{"type":"error","topic":"account-123","code":"forbidden"}` | Codes: `forbidden`, `missing_after`, `replay_failed`, `bad_message`, `unknown_type` |
 
-The socket URL takes these query parameters: `ticket` for `ticket.Redeemer`, `reconnect=1` on a reconnect, for the metrics, and `slow=1` when `Settings.SlowWriteDelay` allows slow mode. The server selects the protocol `push.v1` when the client offers it.
+The socket URL takes these query parameters: `reconnect=1` on a reconnect, for the metrics, and `slow=1` when `Settings.SlowWriteDelay` allows slow mode. The server selects the protocol `push.v1` when the client offers it.
 
 Close codes:
 
@@ -248,7 +219,7 @@ The npm package `@hpcsc/push` in [`browser/`](browser/README.md) does all of thi
 | `WriteTimeout` | 10 s | The longest time for one write to a socket |
 | `MaxMessageBytes` | 4096 | The largest client message, in bytes |
 | `MessagesPerSecond`, `MessageBurst` | 10, 20 | The rate limit for client messages |
-| `MaxConnections` | 10,000 | The most sockets that `SocketHandler` keeps open at the same time. Above it, the handler answers 503 before it redeems the ticket. 0 turns the limit off |
+| `MaxConnections` | 10,000 | The most sockets that `SocketHandler` keeps open at the same time. Above it, the handler answers 503 before it calls `authenticate`. 0 turns the limit off |
 | `DrainDelay` | 5 s | The wait between the failed health check and the first close |
 | `DrainPeriod` | 10 s | The time over which a drain closes all connections |
 | `OriginPatterns` | empty | The hosts, other than the host of the request, whose pages can open a socket |
@@ -294,7 +265,7 @@ flowchart TB
         source["Source"]
         historyAdapter["History adapter"]
         accessAdapter["Access adapter"]
-        authenticate["authenticate<br/>your session check"]
+        verify["verify<br/>your session or token check"]
     end
     subgraph pushPkg["push"]
         server["Server"]
@@ -302,16 +273,9 @@ flowchart TB
         update["Update"]
         history(["History"])
         access(["Access"])
+        authFuncs["Cookie, Bearer<br/>make an AuthenticateFunc"]
+        verifyFunc(["VerifyFunc"])
         auth["Auth<br/>ErrUnauthenticated"]
-    end
-    subgraph ticketPkg["push/ticket"]
-        handler["Handler<br/>issues a ticket"]
-        redeemer["Redeemer<br/>authenticates a socket request"]
-        store(["Store"])
-    end
-    subgraph ticketStorePkg["push/ticket/store"]
-        postgres["NewPostgres"]
-        memory["NewMemory"]
     end
     subgraph sendPkg["push/internal/send"]
         queue["Queue"]
@@ -323,7 +287,7 @@ flowchart TB
     source -->|Publish| server
     historyAdapter -->|implements| history
     accessAdapter -->|implements| access
-    authenticate --> auth
+    verify -->|implements| verifyFunc
     server --> settings
     server --> update
     server --> history
@@ -332,21 +296,16 @@ flowchart TB
     server -->|one for each connection| queue
     server -->|last updates for replays| recentUpdates
     history --> update
-    handler --> store
-    handler --> auth
-    redeemer --> store
-    redeemer --> auth
-    store --> auth
-    postgres -->|implements| store
-    memory -->|implements| store
+    authFuncs --> verifyFunc
+    verifyFunc --> auth
 
     classDef lib fill:#dbeafe,stroke:#1d4ed8,color:#111827
     classDef yours fill:#fef3c7,stroke:#b45309,color:#111827
-    class server,settings,update,history,access,auth,handler,redeemer,store,postgres,memory,queue,recentUpdates lib
-    class source,historyAdapter,accessAdapter,authenticate yours
+    class server,settings,update,history,access,authFuncs,verifyFunc,auth,queue,recentUpdates lib
+    class source,historyAdapter,accessAdapter,verify yours
 ```
 
-Each arrow points down, and no arrow goes from `push` to `push/ticket`. `SocketHandler` takes a function that returns an `Auth`, and the project gives it `ticket.Redeemer`. So the server does not know about tickets, and a project with its own handshake gives its own function.
+Each arrow points down. `SocketHandler` takes an `AuthenticateFunc`, and `push.Cookie` or `push.Bearer` makes one from the `VerifyFunc` of the project. A project with another kind of handshake gives its own `AuthenticateFunc`.
 
 ### Inside the `push` Package
 
@@ -390,4 +349,4 @@ flowchart LR
 
 ## Development
 
-`task check` runs every check that CI runs: the Go lint, the Go tests, `govulncheck`, the unit tests and the end-to-end tests of the browser client, and a check that `docs/failures.md` and `docs/interactions.svg` match `docs/failure-map.html`. After a change to the failure map, run `task docs`. It needs Go, Node and Docker: `task test` starts Postgres on port 5443 for the tests of the Postgres ticket store, and `task db:stop` stops it.
+`task check` runs every check that CI runs: the Go lint, the Go tests, `govulncheck`, the unit tests and the end-to-end tests of the browser client, and a check that `docs/failures.md` and `docs/interactions.svg` match `docs/failure-map.html`. After a change to the failure map, run `task docs`. It needs Go and Node.
