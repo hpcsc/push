@@ -334,7 +334,8 @@ Each arrow points down, and no arrow goes from `push` to `push/ticket`. `SocketH
 
 ```mermaid
 flowchart LR
-    server["Server<br/>connections and topics of one instance"]
+    server["Server<br/>connections of one instance"]
+    topics["topics<br/>subscribers and recent updates of each topic"]
     connection["connection<br/>one socket"]
     client["client<br/>auth, reconnect, slow mode"]
     subscription["subscription<br/>cursor of one topic"]
@@ -346,11 +347,13 @@ flowchart LR
     access(["Access"])
     queue["send.Queue"]
 
-    server -->|deliver, close| connection
-    connection -->|join, leave, replay| server
-    server -->|Add, After| recent
-    server -->|UpdatesAfter when the recent updates cannot answer| history
-    server -->|one for each published update| delivery
+    server -->|publish, unsubscribeAll| topics
+    server -->|close| connection
+    topics -->|deliver| connection
+    connection -->|subscribe, unsubscribe| topics
+    topics -->|Add, After| recent
+    topics -->|UpdatesAfter when the recent updates cannot answer| history
+    topics -->|one for each published update| delivery
     connection --> client
     connection -->|CanSubscribe| access
     connection --> subscription
@@ -361,10 +364,11 @@ flowchart LR
     delivery --> message
 ```
 
-- `Server` and `connection` use the private fields and methods of each other, so they stay in one package.
-- `Server` encodes each published update one time, as a `delivery`. Every subscription and the recent updates get the same `delivery`, so a fan-out to many connections encodes nothing again.
+- `Server`, `topics` and `connection` use the private fields and methods of each other, so they stay in one package.
+- `topics` adds a new subscriber before it reads the replay, and it adds each published update to the recent updates before it sends the update to the subscribers. So a subscriber misses no update between the replay and the live updates.
+- `topics` encodes each published update one time, as a `delivery`. Every subscription and the recent updates get the same `delivery`, so a fan-out to many connections encodes nothing again.
 - A `subscription` puts the replay and the live updates of one topic in position order. Then the `connection` puts them in its send queue, and only its write loop writes to the socket.
-- `Server` and `connection` also read `Settings` and write `metrics`. These arrows are not in the diagram, because every part has them.
+- `Server`, `topics` and `connection` also read `Settings` and write `metrics`. These arrows are not in the diagram, because every part has them.
 
 ## Development
 

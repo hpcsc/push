@@ -102,7 +102,7 @@ func (c *connection) deliver(d delivery) {
 	}
 }
 
-func (c *connection) topics() []string {
+func (c *connection) subscribedTopics() []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -114,7 +114,7 @@ func (c *connection) close(code websocket.StatusCode, reason string) {
 		c.server.metrics.connectionClosed(fmt.Sprintf("server_%d", code))
 		c.server.logger.Info("connection closes", "connection", c.id, "user", c.client.auth.User, "code", int(code), "reason", reason)
 		c.cancel()
-		// Publish calls close with the server lock held, and Close can wait 10 s for the client
+		// topics.publish calls close with the lock of the topics held, and Close can wait 10 s for the client
 		go c.ws.Close(code, reason)
 	})
 }
@@ -191,19 +191,18 @@ func (c *connection) subscribe(topic string, after string) {
 	c.mu.Lock()
 	c.subscriptions[topic] = s
 	c.mu.Unlock()
-	c.server.join(topic, c)
 
-	replayed, err := c.server.replay(c.ctx, topic, after)
+	replayed, err := c.server.topics.subscribe(c.ctx, c, topic, after)
 	switch {
 	case errors.Is(err, errReplayBusy):
 		c.close(websocket.StatusTryAgainLater, "too many replays")
 	case errors.Is(err, ErrReplayUnavailable):
-		c.unsubscribe(topic)
+		c.deleteSubscription(topic)
 		c.server.metrics.resyncSent()
 		c.send("", serverMessage{Type: "resync", Topic: topic})
 	case err != nil:
 		c.server.logger.Error("replay failed", "connection", c.id, "topic", topic, "error", err)
-		c.unsubscribe(topic)
+		c.deleteSubscription(topic)
 		c.send("", serverMessage{Type: "error", Topic: topic, Code: "replay_failed"})
 	default:
 		count := len(replayed)
@@ -215,11 +214,15 @@ func (c *connection) subscribe(topic string, after string) {
 }
 
 func (c *connection) unsubscribe(topic string) {
-	c.server.leave(topic, c)
+	c.server.topics.unsubscribe(c, topic)
+	c.deleteSubscription(topic)
+}
 
+func (c *connection) deleteSubscription(topic string) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	delete(c.subscriptions, topic)
-	c.mu.Unlock()
 }
 
 func (c *connection) send(key string, msg serverMessage) error {

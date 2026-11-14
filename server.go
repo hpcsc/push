@@ -13,27 +13,20 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/hpcsc/push/internal/recent"
 )
 
-var errReplayBusy = errors.New("no free replay slot before the replay timeout")
-
 type Server struct {
-	history  History
+	topics   *topics
 	access   Access
 	settings Settings
 	metrics  *metrics
 	logger   *slog.Logger
 
-	recentUpdates *recent.Updates[delivery]
-	replaySlots   chan struct{}
-	admitted      atomic.Int64
-
+	admitted atomic.Int64
 	draining atomic.Bool
 
 	mu          sync.RWMutex
 	connections map[*connection]struct{}
-	topics      map[string]map[*connection]struct{}
 }
 
 func NewServer(history History, access Access, settings Settings, logger *slog.Logger) (*Server, error) {
@@ -41,16 +34,14 @@ func NewServer(history History, access Access, settings Settings, logger *slog.L
 		return nil, err
 	}
 
+	m := newMetrics()
 	s := &Server{
-		history:       history,
-		access:        access,
-		settings:      settings,
-		metrics:       newMetrics(),
-		logger:        logger,
-		recentUpdates: recent.NewUpdates[delivery](settings.MaxRecentUpdates, settings.MaxReplayUpdates),
-		replaySlots:   make(chan struct{}, settings.MaxConcurrentReplays),
-		connections:   make(map[*connection]struct{}),
-		topics:        make(map[string]map[*connection]struct{}),
+		topics:      newTopics(history, settings, m, logger),
+		access:      access,
+		settings:    settings,
+		metrics:     m,
+		logger:      logger,
+		connections: make(map[*connection]struct{}),
 	}
 
 	s.metrics.track("connections_open", func() any { return s.OpenConnections() })
@@ -158,65 +149,7 @@ func (s *Server) Draining() bool {
 }
 
 func (s *Server) Publish(u Update) {
-	d, err := newDelivery(u)
-	if err != nil {
-		s.logger.Error("encode update", "topic", u.Topic, "position", u.Position, "error", err)
-		return
-	}
-
-	// the recent updates get the update before the subscribers do: a subscription that joins between the two then finds it in the replay
-	s.recentUpdates.Add(u.Topic, u.Position, d)
-
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	for c := range s.topics[u.Topic] {
-		c.deliver(d)
-	}
-}
-
-// replay returns errReplayBusy when no History slot is free before the replay timeout.
-func (s *Server) replay(ctx context.Context, topic, after string) ([]delivery, error) {
-	held, err := s.recentUpdates.After(topic, after)
-	if err == nil {
-		s.metrics.replayedFromRecentUpdates(len(held))
-		return held, nil
-	}
-	if errors.Is(err, recent.ErrGapTooLarge) {
-		return nil, ErrReplayUnavailable
-	}
-
-	ctx, cancel := context.WithTimeout(ctx, s.settings.ReplayTimeout)
-	defer cancel()
-
-	select {
-	case s.replaySlots <- struct{}{}:
-		defer func() { <-s.replaySlots }()
-	case <-ctx.Done():
-		return nil, errReplayBusy
-	}
-
-	updates, err := s.history.UpdatesAfter(ctx, topic, after, s.settings.MaxReplayUpdates)
-	if err != nil {
-		return nil, err
-	}
-
-	s.metrics.replayedFromHistory(len(updates))
-	return s.deliveries(updates), nil
-}
-
-func (s *Server) deliveries(updates []Update) []delivery {
-	result := make([]delivery, 0, len(updates))
-	for _, u := range updates {
-		d, err := newDelivery(u)
-		if err != nil {
-			s.logger.Error("encode update", "topic", u.Topic, "position", u.Position, "error", err)
-			continue
-		}
-		result = append(result, d)
-	}
-
-	return result
+	s.topics.publish(u)
 }
 
 func (s *Server) admit() bool {
@@ -297,36 +230,10 @@ func (s *Server) add(c *connection) {
 }
 
 func (s *Server) remove(c *connection) {
+	s.topics.unsubscribeAll(c)
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	delete(s.connections, c)
-	for _, topic := range c.topics() {
-		s.leaveLocked(topic, c)
-	}
-}
-
-func (s *Server) join(topic string, c *connection) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if s.topics[topic] == nil {
-		s.topics[topic] = make(map[*connection]struct{})
-	}
-	s.topics[topic][c] = struct{}{}
-}
-
-func (s *Server) leave(topic string, c *connection) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	s.leaveLocked(topic, c)
-}
-
-// caller must hold s.mu
-func (s *Server) leaveLocked(topic string, c *connection) {
-	delete(s.topics[topic], c)
-	if len(s.topics[topic]) == 0 {
-		delete(s.topics, topic)
-	}
 }

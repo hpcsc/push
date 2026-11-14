@@ -116,7 +116,7 @@ recent updates in memory
 
 Failures at this point: [Missed updates](#a-client-misses-updates-while-it-reconnects), [Reconnect storm](#a-reconnect-storm-floods-the-database).
 
-Code: `server.go · replay`, `internal/recent/updates.go`.
+Code: `topics.go · replay`, `internal/recent/updates.go`.
 
 ### 7. Subscribed, then the replay
 
@@ -151,7 +151,7 @@ source reads new events below the watermark
 
 Failures at this point: [Late commit](#the-source-skips-an-update-that-commits-late).
 
-Code: `server.go · Publish`, `your source`.
+Code: `topics.go · publish`, `your source`.
 
 ### 9. Send a live update
 
@@ -283,7 +283,7 @@ Points: [5. Subscribe to a topic](#5-subscribe-to-a-topic), [6. Read the replay]
 | `MaxReplayUpdates` | 200 | The largest replay. Must be smaller than SendQueueSize |
 | `MaxRecentUpdates` | 10,000 | The published updates that the server keeps for replays |
 
-Code: `server.go · replay`, `internal/recent/updates.go`, `browser/src/connection.ts · resync`.
+Code: `topics.go · replay`, `internal/recent/updates.go`, `browser/src/connection.ts · resync`.
 
 #### An update lands between the snapshot and the subscription
 
@@ -390,7 +390,7 @@ Points: [6. Read the replay](#6-read-the-replay).
 | `MaxConcurrentReplays` | 8 | The History calls at the same time on one instance |
 | `ReplayTimeout` | 5 s | The wait for a slot plus the History call |
 
-Code: `server.go · replay`.
+Code: `topics.go · replay`.
 
 #### An instance gets more sockets than it can carry
 
