@@ -9,24 +9,31 @@
 - deploys that close every connection of an instance
 - clients that send too much
 
-A project gives the package its event store, its access rules and its ticket store. The package does the rest.
+A project gives the module its event store, its access rules and its ticket store. The module does the rest.
 
-## How the Package Fits Into a Service
+| Package | Contents |
+| --- | --- |
+| `github.com/hpcsc/push` | The hub, its settings, and the interfaces that a project implements |
+| `github.com/hpcsc/push/ticket` | One-time tickets for the WebSocket handshake: `ticket.Store`, the ticket endpoint, and the `Redeemer` for the socket handler |
+| `github.com/hpcsc/push/ticket/store` | `store.NewMemory`, a `ticket.Store` for tests and for one instance |
+
+## How the Module Fits Into a Service
 
 ```mermaid
 flowchart TB
     browser["Browser client<br/>follows the protocol"]
     lb["Load balancer"]
     subgraph instance["Each instance of your service"]
-        subgraph library["push package"]
-            ticketHandler["TicketHandler"]
+        subgraph library["push module"]
+            ticketHandler["ticket.Handler"]
+            redeemer["ticket.Redeemer"]
             socketHandler["SocketHandler"]
             healthHandler["HealthHandler and Drain"]
             hub["Hub<br/>topics, connections, send queues"]
         end
         snapshot["Snapshot endpoint<br/>state and position"]
         authenticate["authenticate<br/>your session or token"]
-        tickets["TicketStore"]
+        tickets["ticket.Store"]
         access["Access"]
         history["History"]
         source["Source"]
@@ -40,7 +47,8 @@ flowchart TB
     lb -->|health check| healthHandler
     ticketHandler --> authenticate
     ticketHandler -->|Issue| tickets
-    socketHandler -->|Redeem| tickets
+    socketHandler --> redeemer
+    redeemer -->|Redeem| tickets
     socketHandler --> hub
     hub -->|CanSubscribe| access
     hub -->|EventsAfter| history
@@ -52,15 +60,15 @@ flowchart TB
 
     classDef lib fill:#dbeafe,stroke:#1d4ed8,color:#111827
     classDef yours fill:#fef3c7,stroke:#b45309,color:#111827
-    class ticketHandler,socketHandler,healthHandler,hub lib
+    class ticketHandler,redeemer,socketHandler,healthHandler,hub lib
     class snapshot,authenticate,tickets,access,history,source yours
 ```
 
-The blue boxes come from the package. The yellow boxes are the code of your service.
+The blue boxes come from the module. The yellow boxes are the code of your service.
 
 1. The client loads the state of a topic, and the position of the last event in that state, from your snapshot endpoint.
-2. The client gets a one-time ticket. `TicketHandler` asks your `authenticate` function who the user is, and your `TicketStore` keeps the ticket.
-3. The client opens the WebSocket with the ticket and subscribes with the position. The hub checks the topic with your `Access`, and replays the missed events from your `History`.
+2. The client gets a one-time ticket. `ticket.Handler` asks your `authenticate` function who the user is, and your `ticket.Store` keeps the ticket.
+3. The client opens the WebSocket with the ticket and subscribes with the position. `ticket.Redeemer` redeems the ticket for the socket handler. The hub checks the topic with your `Access`, and replays the missed events from your `History`.
 4. Your source reads each new event from the database and calls `hub.Publish`. The hub sends it to every subscriber of its topic, on this instance.
 
 Each instance runs its own hub, and each source reads every event. So an event reaches the subscribers on every instance, and the load balancer needs no sticky sessions. The load balancer reads the health check, which fails when a drain starts.
@@ -71,7 +79,7 @@ Each instance runs its own hub, and each source reads every event. So an event r
 | --- | --- |
 | `History` | Returns the events of a topic after a position, with a limit. Returns `ErrReplayUnavailable` when it cannot return all of them |
 | `Access` | Says whether a user can subscribe to a topic |
-| `TicketStore` | Issues and redeems one-time tickets. With more than one instance, all instances must share the store. `MemoryTicketStore` suits tests and one instance |
+| `ticket.Store` | Issues and redeems one-time tickets. With more than one instance, all instances must share the store. `store.NewMemory` suits tests and one instance |
 | A source | Calls `hub.Publish` for each new event, in position order, with no gap |
 | A snapshot endpoint | Returns the state of a topic and the position of the last event in that state |
 
@@ -83,8 +91,8 @@ if err != nil {
 	return err
 }
 
-mux.Handle("POST /api/push/tickets", hub.TicketHandler(tickets, authenticate))
-mux.Handle("GET /api/ws", hub.SocketHandler(tickets, push.SocketOptions{}))
+mux.Handle("POST /api/push/tickets", ticket.Handler(tickets, authenticate, logger))
+mux.Handle("GET /api/ws", hub.SocketHandler(ticket.Redeemer(tickets)))
 mux.Handle("GET /healthz", hub.HealthHandler())
 expvar.Publish("push", hub.Metrics())
 
@@ -95,7 +103,9 @@ hub.Drain(ctx)
 httpServer.Shutdown(ctx)
 ```
 
-- `authenticate` is a `func(*http.Request) (push.Auth, bool)`. It returns the user of the request and the end of their auth, for example the expiry of the session.
+- `tickets` is your `ticket.Store`, for example `store.NewMemory(30 * time.Second)` in a test.
+- `authenticate` is a `func(*http.Request) (push.Auth, error)`. It returns the user of the request and the end of their auth, for example the expiry of the session. For a request without valid credentials, it returns `push.ErrUnauthenticated`, and the handler answers 401. Another error gives 500.
+- `SocketHandler` takes a function of the same type. A project with its own handshake, for example a cookie on the same site, gives its own function and needs no tickets.
 - `http.Server.Shutdown` does not wait for WebSockets, so call `Drain` first.
 - `Serve` opens no socket itself. A project with its own handshake can call it with a socket that it accepted.
 
@@ -158,7 +168,7 @@ From the server:
 | `{"type":"resync","topic":"account-123"}` | The server cannot replay the gap. Load a snapshot and subscribe again |
 | `{"type":"error","topic":"account-123","code":"forbidden"}` | Codes: `forbidden`, `missing_after`, `replay_failed`, `bad_message`, `unknown_type` |
 
-The socket URL takes these query parameters: `ticket` (necessary), `reconnect=1` on a reconnect, for the metrics, and `slow=1` when `SocketOptions.SlowWriteDelay` allows slow mode.
+The socket URL takes these query parameters: `ticket` for `ticket.Redeemer`, `reconnect=1` on a reconnect, for the metrics, and `slow=1` when `Settings.SlowWriteDelay` allows slow mode.
 
 Close codes:
 
@@ -205,6 +215,8 @@ Close codes:
 | `MaxConnections` | 10,000 | The most sockets that `SocketHandler` keeps open at the same time. Above it, the handler answers 503 before it redeems the ticket. 0 turns the limit off |
 | `DrainDelay` | 5 s | The wait between the failed health check and the first close |
 | `DrainPeriod` | 10 s | The time over which a drain closes all connections |
+| `OriginPatterns` | empty | The hosts, other than the host of the request, whose pages can open a socket |
+| `SlowWriteDelay` | 0 | The wait before each message for a client that asks for slow mode with `slow=1`. Use it only in tests and demos |
 
 Rules for the settings:
 

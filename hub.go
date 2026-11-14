@@ -2,7 +2,6 @@ package push
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"expvar"
 	"fmt"
@@ -29,6 +28,8 @@ type History interface {
 type Access interface {
 	CanSubscribe(user, topic string) bool
 }
+
+var ErrUnauthenticated = errors.New("the request has no valid credentials")
 
 // Auth is the user of a connection, and the end of the auth that opened it. A zero ExpiresAt means
 // that only Settings.AuthTTL limits the auth.
@@ -64,6 +65,10 @@ type Settings struct {
 	// DrainDelay is the wait between the failed health check and the first close, so that the load balancer stops new connections first.
 	DrainDelay  time.Duration
 	DrainPeriod time.Duration
+	// OriginPatterns are the hosts, other than the host of the request, whose pages can open a socket.
+	OriginPatterns []string
+	// SlowWriteDelay lets a client ask for slow mode with slow=1 in the URL. Leave it 0 outside tests and demos.
+	SlowWriteDelay time.Duration
 }
 
 func DefaultSettings() Settings {
@@ -126,13 +131,6 @@ func (s Settings) check() error {
 	}
 
 	return errors.Join(problems...)
-}
-
-type SocketOptions struct {
-	// OriginPatterns are the hosts, other than the host of the request, whose pages can open a socket.
-	OriginPatterns []string
-	// SlowWriteDelay lets a client ask for slow mode with slow=1 in the URL. Leave it 0 outside tests and demos.
-	SlowWriteDelay time.Duration
 }
 
 type Hub struct {
@@ -199,36 +197,16 @@ func (h *Hub) Serve(ctx context.Context, ws *websocket.Conn, client Client) {
 	c.run()
 }
 
-// TicketHandler answers {"ticket": "..."} when authenticate accepts the request.
-func (h *Hub) TicketHandler(store TicketStore, authenticate func(*http.Request) (Auth, bool)) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		auth, ok := authenticate(r)
-		if !ok {
-			http.Error(w, "sign in first", http.StatusUnauthorized)
-			return
-		}
-
-		ticket, err := store.Issue(r.Context(), auth)
-		if err != nil {
-			h.logger.Error("issue ticket", "user", auth.User, "error", err)
-			http.Error(w, "internal error", http.StatusInternalServerError)
-			return
-		}
-
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]string{"ticket": ticket})
-	})
-}
-
-// SocketHandler opens a WebSocket for a request with a valid ticket in its URL, and serves it until it closes.
-func (h *Hub) SocketHandler(store TicketStore, options SocketOptions) http.Handler {
+// SocketHandler opens a WebSocket for a request that authenticate accepts, and serves it until it closes.
+// authenticate returns ErrUnauthenticated for a request without valid credentials.
+func (h *Hub) SocketHandler(authenticate func(*http.Request) (Auth, error)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if h.Draining() {
 			http.Error(w, "this instance is draining", http.StatusServiceUnavailable)
 			return
 		}
 
-		// the check comes before the redeem, so that a refused client can use its ticket on another instance
+		// the check comes before authenticate, so that a refused client keeps a one-time credential, such as a ticket, for another instance
 		if !h.admit() {
 			h.metrics.connectionRefused()
 			http.Error(w, "this instance is full", http.StatusServiceUnavailable)
@@ -236,28 +214,27 @@ func (h *Hub) SocketHandler(store TicketStore, options SocketOptions) http.Handl
 		}
 		defer h.admitted.Add(-1)
 
-		query := r.URL.Query()
-
-		auth, err := store.Redeem(r.Context(), query.Get("ticket"))
-		if errors.Is(err, ErrTicketInvalid) {
-			http.Error(w, "the ticket is not valid", http.StatusUnauthorized)
+		auth, err := authenticate(r)
+		if errors.Is(err, ErrUnauthenticated) {
+			http.Error(w, "sign in first", http.StatusUnauthorized)
 			return
 		}
 		if err != nil {
-			h.logger.Error("redeem ticket", "error", err)
+			h.logger.Error("authenticate socket request", "error", err)
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
 		}
 
 		// Accept refuses a request whose Origin is not the host or one of the patterns, so another site cannot open a socket for the user
-		ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{OriginPatterns: options.OriginPatterns})
+		ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{OriginPatterns: h.settings.OriginPatterns})
 		if err != nil {
 			return
 		}
 
+		query := r.URL.Query()
 		client := Client{Auth: auth, Reconnect: query.Get("reconnect") == "1"}
-		if options.SlowWriteDelay > 0 && query.Get("slow") == "1" {
-			client.WriteDelay = options.SlowWriteDelay
+		if h.settings.SlowWriteDelay > 0 && query.Get("slow") == "1" {
+			client.WriteDelay = h.settings.SlowWriteDelay
 		}
 
 		h.Serve(r.Context(), ws, client)
