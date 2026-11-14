@@ -24,17 +24,14 @@ type serverMessage struct {
 	Connection    string          `json:"connection,omitempty"`
 	HeartbeatMS   int64           `json:"heartbeat_ms,omitempty"`
 	AuthExpiresAt *time.Time      `json:"auth_expires_at,omitempty"`
-
-	createdAt time.Time
 }
 
 func updateMessage(u Update) serverMessage {
 	return serverMessage{
-		Type:      "update",
-		Topic:     u.Topic,
-		Position:  u.Position,
-		Data:      u.Data,
-		createdAt: u.CreatedAt,
+		Type:     "update",
+		Topic:    u.Topic,
+		Position: u.Position,
+		Data:     u.Data,
 	}
 }
 
@@ -47,5 +44,5 @@ type frame struct {
 func encode(msg serverMessage) (frame, error) {
 	data, err := json.Marshal(msg)
 
-	return frame{data: data, createdAt: msg.createdAt}, err
+	return frame{data: data}, err
 }
