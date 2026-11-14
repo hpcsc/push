@@ -121,6 +121,20 @@ type Event struct {
 
 A source must not skip an event. With Postgres, read only the events of finished transactions: the events below `pg_snapshot_xmin(pg_current_snapshot())`. A transaction that commits late can otherwise add an event below a position that the source has passed.
 
+## Replays
+
+A replay reads memory first, and reads `History` only when memory cannot answer:
+
+| Case | Answer |
+| --- | --- |
+| Memory holds every event of the topic after the cursor | A replay from memory, with no database call |
+| Memory dropped an event of the topic after the cursor | `resync`. Memory still holds `ReplayLimit` events after the dropped one, so the gap is too large for any replay |
+| Memory holds no event of the topic, or its oldest event is after the cursor | A `History` call. At most `MaxConcurrentReplays` calls run at the same time on one instance |
+
+Memory holds the events that the hub published since the instance started: at most `ReplayLimit` for each topic, and `RecentEvents` over all topics. It trusts the source: each topic must get every one of its events, in position order. After a deploy, most clients reconnect within seconds, so most of their replays come from memory.
+
+A replay that waits longer than `ReplayTimeout` for a free `History` slot closes the connection with `1013`. The client then reconnects with backoff. So the replays of a reconnect storm wait in a queue, and the database gets at most `MaxConcurrentReplays` calls at the same time.
+
 ## Protocol
 
 All messages are JSON text frames.
@@ -153,6 +167,7 @@ Close codes:
 | `1008` | Too many messages from the client | Reconnect with backoff |
 | `1009` | A client message is larger than `ReadLimit` | Reconnect with backoff |
 | `1012` | The instance drains | Wait a random time of up to a few seconds, then reconnect |
+| `1013` | No `History` slot was free before `ReplayTimeout` | Reconnect with backoff |
 | `4000` | The connection reached its maximum age | Wait a random time of up to 1 s, then reconnect |
 | `4001` | The auth expired | Get a new ticket and reconnect at once. Stop when the ticket request returns 401 |
 | `4002` | The send queue is full | Reconnect with backoff |
@@ -179,7 +194,10 @@ Close codes:
 | `AuthTTL` | 15 min | The longest auth of one connection. A shorter `Auth.ExpiresAt` wins |
 | `MaxAge` | 30 min | The age at which a connection closes, minus a random value of up to 20 % |
 | `SendQueueSize` | 256 | The messages that can wait for one connection |
-| `ReplayLimit` | 200 | The largest replay. A larger gap gets `resync` |
+| `ReplayLimit` | 200 | The largest replay. A larger gap gets `resync`. Memory keeps at most this number of events for each topic |
+| `RecentEvents` | 10,000 | The published events, over all topics, that memory keeps for replays. 0 turns memory off |
+| `MaxConcurrentReplays` | 8 | The `History` calls that run at the same time on one instance |
+| `ReplayTimeout` | 5 s | The longest time for one replay: the wait for a slot and the `History` call |
 | `WriteTimeout` | 10 s | The longest time for one write to a socket |
 | `ReadLimit` | 4096 | The largest client message, in bytes |
 | `MessagesPerSecond`, `MessageBurst` | 10, 20 | The rate limit for client messages |
@@ -193,6 +211,7 @@ Rules for the settings:
 | `ReplayLimit` must be smaller than `SendQueueSize` | A replay goes into the send queue at once. `NewHub` checks this rule |
 | `ReplayLimit` must be larger than the events of one topic during one snapshot load | Otherwise a client that loads a snapshot is behind again before it subscribes, and gets `resync` again and again |
 | `HeartbeatInterval` must be shorter than the shortest idle timeout on the path | A proxy closes a quiet connection. AWS ALB and nginx use 60 s by default |
+| `RecentEvents` times the size of an event must fit in the memory of the instance | Memory keeps the encoded events until newer events replace them |
 | `DrainDelay` must be longer than the time in which the load balancer sees a failed health check | Otherwise new connections arrive while the instance closes the old ones |
 
 ## Metrics
@@ -206,5 +225,6 @@ Rules for the settings:
 | `connections_closed` | Closes by cause, for example `server_4002`, `client_1001`, `write_failed` |
 | `messages_sent`, `messages_replaced` | Messages written to sockets, and messages that a newer message with the same key replaced |
 | `events_replayed`, `resyncs` | Events in replays, and `resync` answers |
+| `replays_from_memory`, `replays_from_history` | Replays that memory answered, and replays that called `History` |
 | `push_latency` | Messages by the time from `CreatedAt` to the socket write |
 | `send_queue_longest` | The longest send queue now |

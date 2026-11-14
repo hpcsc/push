@@ -19,6 +19,8 @@ import (
 
 var ErrReplayUnavailable = errors.New("replay is not available")
 
+var errReplayBusy = errors.New("no free replay slot before the replay timeout")
+
 type History interface {
 	// EventsAfter returns ErrReplayUnavailable when it cannot return every event after the position.
 	EventsAfter(ctx context.Context, topic string, after string, limit int) ([]Event, error)
@@ -49,10 +51,14 @@ type Settings struct {
 	MaxAge            time.Duration
 	SendQueueSize     int
 	ReplayLimit       int
-	WriteTimeout      time.Duration
-	ReadLimit         int64
-	MessagesPerSecond float64
-	MessageBurst      int
+	// RecentEvents is the number of published events, over all topics, that the hub keeps in memory for replays. 0 turns the memory off.
+	RecentEvents         int
+	MaxConcurrentReplays int
+	ReplayTimeout        time.Duration
+	WriteTimeout         time.Duration
+	ReadLimit            int64
+	MessagesPerSecond    float64
+	MessageBurst         int
 	// DrainDelay is the wait between the failed health check and the first close, so that the load balancer stops new connections first.
 	DrainDelay  time.Duration
 	DrainPeriod time.Duration
@@ -60,17 +66,20 @@ type Settings struct {
 
 func DefaultSettings() Settings {
 	return Settings{
-		HeartbeatInterval: 25 * time.Second,
-		AuthTTL:           15 * time.Minute,
-		MaxAge:            30 * time.Minute,
-		SendQueueSize:     256,
-		ReplayLimit:       200,
-		WriteTimeout:      10 * time.Second,
-		ReadLimit:         4096,
-		MessagesPerSecond: 10,
-		MessageBurst:      20,
-		DrainDelay:        5 * time.Second,
-		DrainPeriod:       10 * time.Second,
+		HeartbeatInterval:    25 * time.Second,
+		AuthTTL:              15 * time.Minute,
+		MaxAge:               30 * time.Minute,
+		SendQueueSize:        256,
+		ReplayLimit:          200,
+		RecentEvents:         10_000,
+		MaxConcurrentReplays: 8,
+		ReplayTimeout:        5 * time.Second,
+		WriteTimeout:         10 * time.Second,
+		ReadLimit:            4096,
+		MessagesPerSecond:    10,
+		MessageBurst:         20,
+		DrainDelay:           5 * time.Second,
+		DrainPeriod:          10 * time.Second,
 	}
 }
 
@@ -84,6 +93,8 @@ func (s Settings) check() error {
 		{"MaxAge", float64(s.MaxAge)},
 		{"SendQueueSize", float64(s.SendQueueSize)},
 		{"ReplayLimit", float64(s.ReplayLimit)},
+		{"MaxConcurrentReplays", float64(s.MaxConcurrentReplays)},
+		{"ReplayTimeout", float64(s.ReplayTimeout)},
 		{"WriteTimeout", float64(s.WriteTimeout)},
 		{"ReadLimit", float64(s.ReadLimit)},
 		{"MessagesPerSecond", s.MessagesPerSecond},
@@ -95,6 +106,10 @@ func (s Settings) check() error {
 		if setting.value <= 0 {
 			problems = append(problems, fmt.Errorf("%s must be more than 0", setting.name))
 		}
+	}
+
+	if s.RecentEvents < 0 {
+		problems = append(problems, errors.New("RecentEvents must not be less than 0"))
 	}
 
 	if s.ReplayLimit >= s.SendQueueSize {
@@ -120,6 +135,9 @@ type Hub struct {
 	metrics  *metrics
 	logger   *slog.Logger
 
+	recent      *recentEvents
+	replaySlots chan struct{}
+
 	draining atomic.Bool
 
 	mu          sync.RWMutex
@@ -138,6 +156,8 @@ func NewHub(history History, access Access, settings Settings, logger *slog.Logg
 		settings:    settings,
 		metrics:     newMetrics(),
 		logger:      logger,
+		recent:      newRecentEvents(settings.RecentEvents, settings.ReplayLimit),
+		replaySlots: make(chan struct{}, settings.MaxConcurrentReplays),
 		connections: make(map[*connection]struct{}),
 		topics:      make(map[string]map[*connection]struct{}),
 	}
@@ -268,12 +288,59 @@ func (h *Hub) Publish(e Event) {
 		return
 	}
 
+	// the memory gets the event before the subscribers do: a subscription that joins between the two then finds it in the replay
+	h.recent.add(d)
+
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 
 	for c := range h.topics[e.Topic] {
 		c.deliver(d)
 	}
+}
+
+// replay returns errReplayBusy when no History slot is free before the replay timeout.
+func (h *Hub) replay(ctx context.Context, topic, after string) ([]delivery, error) {
+	recent, err := h.recent.after(topic, after)
+	if err == nil {
+		h.metrics.replayedFromMemory(len(recent))
+		return recent, nil
+	}
+	if !errors.Is(err, errNotInMemory) {
+		return nil, err
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, h.settings.ReplayTimeout)
+	defer cancel()
+
+	select {
+	case h.replaySlots <- struct{}{}:
+		defer func() { <-h.replaySlots }()
+	case <-ctx.Done():
+		return nil, errReplayBusy
+	}
+
+	events, err := h.history.EventsAfter(ctx, topic, after, h.settings.ReplayLimit)
+	if err != nil {
+		return nil, err
+	}
+
+	h.metrics.replayedFromHistory(len(events))
+	return h.deliveries(events), nil
+}
+
+func (h *Hub) deliveries(events []Event) []delivery {
+	result := make([]delivery, 0, len(events))
+	for _, e := range events {
+		d, err := newDelivery(e)
+		if err != nil {
+			h.logger.Error("encode event", "topic", e.Topic, "position", e.Position, "error", err)
+			continue
+		}
+		result = append(result, d)
+	}
+
+	return result
 }
 
 func (h *Hub) Len() int {

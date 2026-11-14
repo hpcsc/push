@@ -188,11 +188,10 @@ func (c *connection) subscribe(topic string, after string) {
 	c.mu.Unlock()
 	c.hub.join(topic, c)
 
-	ctx, cancel := context.WithTimeout(c.ctx, 5*time.Second)
-	defer cancel()
-
-	events, err := c.hub.history.EventsAfter(ctx, topic, after, c.hub.settings.ReplayLimit)
+	replayed, err := c.hub.replay(c.ctx, topic, after)
 	switch {
+	case errors.Is(err, errReplayBusy):
+		c.stop(websocket.StatusTryAgainLater, "too many replays")
 	case errors.Is(err, ErrReplayUnavailable):
 		c.unsubscribe(topic)
 		c.hub.metrics.resyncSent()
@@ -202,12 +201,11 @@ func (c *connection) subscribe(topic string, after string) {
 		c.unsubscribe(topic)
 		c.send("", outbound{Type: "error", Topic: topic, Code: "replay_failed"})
 	default:
-		replayed := len(events)
-		if c.send("", outbound{Type: "subscribed", Topic: topic, Replayed: &replayed}) != nil {
+		count := len(replayed)
+		if c.send("", outbound{Type: "subscribed", Topic: topic, Replayed: &count}) != nil {
 			return
 		}
-		c.hub.metrics.eventsReplayed(replayed)
-		s.finishReplay(c.deliveries(events))
+		s.finishReplay(replayed)
 	}
 }
 
@@ -275,20 +273,6 @@ func (c *connection) write(f frame) error {
 
 	c.hub.metrics.messageSent(f.createdAt)
 	return nil
-}
-
-func (c *connection) deliveries(events []Event) []delivery {
-	result := make([]delivery, 0, len(events))
-	for _, e := range events {
-		d, err := newDelivery(e)
-		if err != nil {
-			c.hub.logger.Error("encode event", "topic", e.Topic, "position", e.Position, "error", err)
-			continue
-		}
-		result = append(result, d)
-	}
-
-	return result
 }
 
 func (c *connection) watch() {

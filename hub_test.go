@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -369,6 +370,91 @@ func TestHub(t *testing.T) {
 			require.Equal(t, http.StatusOK, recorder.Code)
 		})
 	})
+
+	t.Run("replay from memory", func(t *testing.T) {
+		t.Run("replays published events with no History call", func(t *testing.T) {
+			history := &countingHistory{}
+			h := startHub(t, history, testSettings(), alice())
+			for n := range 3 {
+				h.hub.Publish(cardEvent("board:red", n+1))
+			}
+			conn := h.dial(t)
+
+			h.send(t, conn, `{"type":"subscribe","topic":"board:red","after":"0001"}`)
+
+			require.Equal(t, 2, *h.read(t, conn).Replayed)
+			require.Equal(t, position(2), h.read(t, conn).Position)
+			require.Equal(t, position(3), h.read(t, conn).Position)
+			require.Zero(t, history.calls.Load())
+		})
+
+		t.Run("reads History for a cursor before the first event in memory", func(t *testing.T) {
+			history := &countingHistory{memoryHistory: memoryHistory{events: []push.Event{
+				cardEvent("board:red", 1), cardEvent("board:red", 2), cardEvent("board:red", 3),
+			}}}
+			h := startHub(t, history, testSettings(), alice())
+			h.hub.Publish(cardEvent("board:red", 2))
+			h.hub.Publish(cardEvent("board:red", 3))
+			conn := h.dial(t)
+
+			h.send(t, conn, `{"type":"subscribe","topic":"board:red","after":"0000"}`)
+
+			require.Equal(t, 3, *h.read(t, conn).Replayed)
+			require.Equal(t, int32(1), history.calls.Load())
+		})
+
+		t.Run("asks for a resync with no History call when memory dropped an event after the cursor", func(t *testing.T) {
+			settings := testSettings()
+			settings.ReplayLimit = 2
+			history := &countingHistory{}
+			h := startHub(t, history, settings, alice())
+			for n := range 3 {
+				h.hub.Publish(cardEvent("board:red", n+1))
+			}
+			conn := h.dial(t)
+
+			h.send(t, conn, `{"type":"subscribe","topic":"board:red","after":"0000"}`)
+
+			require.Equal(t, "resync", h.read(t, conn).Type)
+			require.Zero(t, history.calls.Load())
+		})
+
+		t.Run("reads History for a topic that memory dropped to stay under its total", func(t *testing.T) {
+			settings := testSettings()
+			settings.RecentEvents = 2
+			history := &countingHistory{memoryHistory: memoryHistory{events: []push.Event{
+				cardEvent("board:red", 1), cardEvent("board:red", 2),
+			}}}
+			h := startHub(t, history, settings, alice())
+			h.hub.Publish(cardEvent("board:red", 1))
+			h.hub.Publish(cardEvent("board:red", 2))
+			h.hub.Publish(cardEvent("board:blue", 3))
+			conn := h.dial(t)
+
+			h.send(t, conn, `{"type":"subscribe","topic":"board:red","after":"0001"}`)
+
+			require.Equal(t, 1, *h.read(t, conn).Replayed)
+			require.Equal(t, int32(1), history.calls.Load())
+		})
+	})
+
+	t.Run("replay slots", func(t *testing.T) {
+		t.Run("closes with 1013 when no History slot is free before the replay timeout", func(t *testing.T) {
+			settings := testSettings()
+			settings.MaxConcurrentReplays = 1
+			settings.ReplayTimeout = 200 * time.Millisecond
+			history := newBlockingHistory(t)
+			h := startHub(t, history, settings, alice())
+			first := h.dial(t)
+			second := h.dial(t)
+			h.send(t, first, `{"type":"subscribe","topic":"board:red","after":"0000"}`)
+			<-history.started
+
+			h.send(t, second, `{"type":"subscribe","topic":"board:blue","after":"0000"}`)
+
+			require.Equal(t, websocket.StatusTryAgainLater, h.readUntilClose(t, second))
+		})
+	})
 }
 
 type memoryHistory struct {
@@ -393,6 +479,36 @@ func (m memoryHistory) EventsAfter(_ context.Context, topic string, after string
 	}
 
 	return found, nil
+}
+
+type countingHistory struct {
+	memoryHistory
+	calls atomic.Int32
+}
+
+func (c *countingHistory) EventsAfter(ctx context.Context, topic string, after string, limit int) ([]push.Event, error) {
+	c.calls.Add(1)
+	return c.memoryHistory.EventsAfter(ctx, topic, after, limit)
+}
+
+// blockingHistory holds its replay slot until the test ends, also after the replay timeout.
+type blockingHistory struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func newBlockingHistory(t *testing.T) *blockingHistory {
+	t.Helper()
+
+	history := &blockingHistory{started: make(chan struct{}, 1), release: make(chan struct{})}
+	t.Cleanup(func() { close(history.release) })
+	return history
+}
+
+func (b *blockingHistory) EventsAfter(context.Context, string, string, int) ([]push.Event, error) {
+	b.started <- struct{}{}
+	<-b.release
+	return nil, nil
 }
 
 type topicAccess map[string][]string
@@ -553,18 +669,21 @@ func readMessage(t *testing.T, conn *websocket.Conn) received {
 
 func testSettings() push.Settings {
 	return push.Settings{
-		Instance:          "test",
-		HeartbeatInterval: time.Minute,
-		AuthTTL:           time.Hour,
-		MaxAge:            time.Hour,
-		SendQueueSize:     64,
-		ReplayLimit:       50,
-		WriteTimeout:      time.Second,
-		ReadLimit:         4096,
-		MessagesPerSecond: 100,
-		MessageBurst:      100,
-		DrainDelay:        10 * time.Millisecond,
-		DrainPeriod:       20 * time.Millisecond,
+		Instance:             "test",
+		HeartbeatInterval:    time.Minute,
+		AuthTTL:              time.Hour,
+		MaxAge:               time.Hour,
+		SendQueueSize:        64,
+		ReplayLimit:          50,
+		RecentEvents:         1000,
+		MaxConcurrentReplays: 4,
+		ReplayTimeout:        time.Second,
+		WriteTimeout:         time.Second,
+		ReadLimit:            4096,
+		MessagesPerSecond:    100,
+		MessageBurst:         100,
+		DrainDelay:           10 * time.Millisecond,
+		DrainPeriod:          20 * time.Millisecond,
 	}
 }
 
