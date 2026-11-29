@@ -153,6 +153,18 @@ func (s *Server) Publish(u Update) {
 	s.topics.publish(u)
 }
 
+// RevokeAuth closes the connections of the user on this instance with CloseAuthRevoked. Every instance must get the call.
+func (s *Server) RevokeAuth(user string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	for c := range s.connections {
+		if c.client.auth.User == user {
+			c.close(CloseAuthRevoked, "auth revoked")
+		}
+	}
+}
+
 func (s *Server) admit() bool {
 	for {
 		admitted := s.admitted.Load()

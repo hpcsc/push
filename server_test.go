@@ -184,6 +184,34 @@ func TestServer(t *testing.T) {
 		})
 	})
 
+	t.Run("revoke auth", func(t *testing.T) {
+		t.Run("closes every connection of the user with 4005", func(t *testing.T) {
+			h := startServer(t, memoryHistory{}, testSettings(), alice())
+			first := h.dial(t)
+			second := h.dial(t)
+
+			h.server.RevokeAuth("alice")
+
+			require.Equal(t, push.CloseAuthRevoked, h.readUntilClose(t, first))
+			require.Equal(t, push.CloseAuthRevoked, h.readUntilClose(t, second))
+		})
+
+		t.Run("keeps the connections of other users open", func(t *testing.T) {
+			s := startSocketHandler(t, testSettings())
+			aliceConn, _, err := s.dial(t, "alice-token", nil)
+			require.NoError(t, err)
+			require.Equal(t, "welcome", readMessage(t, aliceConn).Type)
+			bobConn, _, err := s.dial(t, "bob-token", nil)
+			require.NoError(t, err)
+			require.Equal(t, "welcome", readMessage(t, bobConn).Type)
+
+			s.server.RevokeAuth("alice")
+			writeMessage(t, bobConn, `{"type":"ping","id":7}`)
+
+			require.Equal(t, received{Type: "pong", ID: 7}, readMessage(t, bobConn))
+		})
+	})
+
 	t.Run("backpressure", func(t *testing.T) {
 		t.Run("closes with 4002 when the send queue of a slow client is full", func(t *testing.T) {
 			settings := testSettings()
@@ -618,10 +646,7 @@ func (h *serverHarness) subscribe(t *testing.T, conn *websocket.Conn, topic stri
 func (h *serverHarness) send(t *testing.T, conn *websocket.Conn, message string) {
 	t.Helper()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	require.NoError(t, conn.Write(ctx, websocket.MessageText, []byte(message)))
+	writeMessage(t, conn, message)
 }
 
 func (h *serverHarness) read(t *testing.T, conn *websocket.Conn) received {
@@ -649,16 +674,18 @@ type socketHarness struct {
 	url    string
 }
 
-// startSocketHandler accepts the bearer token alice-token for alice, and refuses every other token.
+// startSocketHandler accepts the bearer tokens alice-token and bob-token for their users, and refuses every other token.
 func startSocketHandler(t *testing.T, settings push.Settings) *socketHarness {
 	t.Helper()
 
+	users := map[string]push.Auth{"alice-token": alice(), "bob-token": bob()}
 	server := newTestServer(t, settings)
 	httpServer := httptest.NewServer(server.SocketHandler(push.Bearer(func(_ context.Context, token string) (push.Auth, error) {
-		if token != "alice-token" {
+		auth, ok := users[token]
+		if !ok {
 			return push.Auth{}, push.ErrUnauthenticated
 		}
-		return alice(), nil
+		return auth, nil
 	})))
 	t.Cleanup(httpServer.Close)
 
@@ -695,6 +722,15 @@ func readMessage(t *testing.T, conn *websocket.Conn) received {
 	return message
 }
 
+func writeMessage(t *testing.T, conn *websocket.Conn, message string) {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	require.NoError(t, conn.Write(ctx, websocket.MessageText, []byte(message)))
+}
+
 func testSettings() push.Settings {
 	return push.Settings{
 		Instance:             "test",
@@ -718,6 +754,10 @@ func testSettings() push.Settings {
 
 func alice() push.Auth {
 	return push.Auth{User: "alice", ExpiresAt: time.Now().Add(time.Hour)}
+}
+
+func bob() push.Auth {
+	return push.Auth{User: "bob", ExpiresAt: time.Now().Add(time.Hour)}
 }
 
 func cardUpdate(topic string, n int) push.Update {

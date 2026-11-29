@@ -24,6 +24,7 @@ const (
 	CloseSendQueueFull   websocket.StatusCode = 4002
 	CloseHeartbeatMissed websocket.StatusCode = 4003
 	CloseUnauthenticated websocket.StatusCode = 4004
+	CloseAuthRevoked     websocket.StatusCode = 4005
 )
 
 type connection struct {

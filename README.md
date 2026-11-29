@@ -5,7 +5,7 @@
 - connections that die with no close frame
 - updates that a client misses while it reconnects
 - clients that read slowly
-- auth that expires on an open connection
+- auth that expires on an open connection, or that a sign-out ends
 - deploys that close every connection of an instance
 - clients that send too much
 
@@ -46,7 +46,7 @@ flowchart TB
     socketHandler --> server
     server -->|CanSubscribe| access
     server -->|UpdatesAfter| history
-    source -->|Publish| server
+    source -->|Publish, RevokeAuth| server
     snapshot --> store
     history --> store
     store -->|new events| source
@@ -72,7 +72,7 @@ Each instance runs its own push server, and each source reads every event. So ea
 | `History` | Returns the updates of a topic after a position, with a limit. Returns `ErrReplayUnavailable` when it cannot return all of them |
 | `Access` | Says whether a user can subscribe to a topic |
 | A `push.VerifyFunc` | Returns the user of a session ID or a bearer token, and the end of their auth. See [Authentication](#authentication) |
-| A source | Calls `server.Publish` with an update for each new event, in position order, with no gap |
+| A source | Calls `server.Publish` with an update for each new event, in position order, with no gap. Calls `server.RevokeAuth` for a sign-out or a lost permission. See [Revoked Auth](#revoked-auth) |
 | A snapshot endpoint | Returns the state of a topic and the position of the last update in that state |
 
 ## Use
@@ -111,6 +111,15 @@ httpServer.Shutdown(ctx)
 - For a refused credential, the server opens the socket and closes it at once with `4004`. A page cannot read the status of a refused handshake, so a `401` looks like a network failure to the client.
 - With the cookie, `SocketHandler` accepts only a page on the host of the request or on `Settings.OriginPatterns`. So a page on another site cannot open a socket with the cookie of the user.
 - For another kind of handshake, write your own `push.AuthenticateFunc`.
+
+## Revoked Auth
+
+A connection keeps its auth until `Auth.ExpiresAt` or `AuthTTL`. A sign-out, a revoked token or a lost permission can end the auth before that. Then call `server.RevokeAuth(user)`. It closes every connection of the user on the instance with `4005`. On `4005`, a client reconnects at once.
+
+- Each instance has its own connections, so every instance must get the call. Call it from the source, when it reads the event of a sign-out or of a permission change: each instance reads every event.
+- After the reconnect, `verify` checks the credentials again, and `Access` checks each topic again. So `verify` must refuse a credential that the sign-out ended, for example a session that is not in the store.
+- `verify` accepts a JWT until its `exp`, unless it checks a list of revoked tokens. After a sign-out in the same browser, the `token` function of the app returns `null`, and the client stops.
+- A handshake that `verify` accepted before the sign-out, and that opens its connection after the call, keeps its auth until it expires.
 
 ## Updates
 
@@ -186,6 +195,7 @@ Close codes:
 | `4002` | The send queue is full | Reconnect with backoff |
 | `4003` | No message from the client for two heartbeat intervals | Reconnect with backoff |
 | `4004` | `authenticate` refused the credentials of the handshake | Stop as signed out. Connect again only after the user signs in again |
+| `4005` | `RevokeAuth` closed the connections of the user | Reconnect at once, with a new token for an API |
 
 ## What a Browser Client Must Do
 
@@ -284,7 +294,7 @@ flowchart TB
         recentUpdates["Updates"]
     end
 
-    source -->|Publish| server
+    source -->|Publish, RevokeAuth| server
     historyAdapter -->|implements| history
     accessAdapter -->|implements| access
     verify -->|implements| verifyFunc
