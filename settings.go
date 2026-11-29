@@ -8,6 +8,7 @@ import (
 
 type Settings struct {
 	Instance          string
+	Build             string
 	HeartbeatInterval time.Duration
 	AuthTTL           time.Duration
 	MaxAge            time.Duration

@@ -7,6 +7,7 @@
 - clients that read slowly
 - auth that expires on an open connection, or that a sign-out ends
 - deploys that close every connection of an instance
+- pages of an old build that stay open after a deploy
 - clients that send too much
 
 A project gives the module the history of its updates, its access rules, and a function that says who the user of a session or a token is. The module does the rest.
@@ -157,6 +158,13 @@ The recent updates are the updates that the server published since the instance 
 
 A replay that waits longer than `ReplayTimeout` for a free `History` slot closes the connection with `1013`. The client then reconnects with backoff. So the replays of a reconnect storm wait in a queue, and the database gets at most `MaxConcurrentReplays` calls at the same time.
 
+## New Builds
+
+A page can stay open for days, and a deploy can change the `Data` of the updates. Set `Settings.Build` to the build of the service, for example the commit of the deploy. The server sends it in `welcome`. So a page of an old build sees the new build when it reconnects after the deploy, and the client can ask the user to reload the page.
+
+- A build that differs is not always newer. During a rolling deploy, a page of the new build can connect to an instance of the old build. So ask the user to reload, or reload at the next navigation. A reload at once can load the page from an old instance, and then reload again.
+- The old pages get the updates of the new build until they reload. Change `Data` so that an old page can still read it, for example add a field before you remove the old one.
+
 ## Protocol
 
 All messages are JSON text frames.
@@ -173,7 +181,7 @@ From the server:
 
 | Message | Purpose |
 | --- | --- |
-| `{"type":"welcome","instance":"a","connection":"...","heartbeat_ms":25000,"auth_expires_at":"..."}` | The first message of each connection |
+| `{"type":"welcome","instance":"a","build":"...","connection":"...","heartbeat_ms":25000,"auth_expires_at":"..."}` | The first message of each connection. `build` is there when `Settings.Build` has a value |
 | `{"type":"pong","id":7}` | The answer to a `ping` |
 | `{"type":"subscribed","topic":"account-123","replayed":3}` | The replayed updates and then the live updates follow |
 | `{"type":"update","topic":"account-123","position":"...","data":{...}}` | One update |
@@ -208,6 +216,7 @@ The npm package `@hpcsc/push` in [`browser/`](browser/README.md) does all of thi
 - Treat a handshake that fails as a close, for example a 503 from an instance that is full or that drains. Reconnect with backoff.
 - Reconnect at once when the browser goes online, and when the tab becomes visible.
 - Load the snapshot of a topic, then subscribe with `after` set to the position of the snapshot.
+- When `welcome` has a `build` that differs from the build of the page, ask the user to reload the page.
 - Keep a cursor for each topic: the position of the last update. Ignore an update whose position is not after the cursor. Subscribe with the cursor after each reconnect.
 - On `resync`, load a new snapshot and subscribe again.
 
@@ -218,6 +227,7 @@ The npm package `@hpcsc/push` in [`browser/`](browser/README.md) does all of thi
 | Field | Default | Purpose |
 | --- | --- | --- |
 | `Instance` | empty | The name in the `welcome` message and in the logs |
+| `Build` | empty | The build of the service, in the `welcome` message. See [New Builds](#new-builds) |
 | `HeartbeatInterval` | 25 s | The client ping interval. The server closes a connection with no message for two intervals |
 | `AuthTTL` | 15 min | The longest auth of one connection. A shorter `Auth.ExpiresAt` wins |
 | `MaxAge` | 30 min | The age at which a connection closes, minus a random value of up to 20 % |

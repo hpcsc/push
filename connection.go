@@ -79,6 +79,7 @@ func (c *connection) run() {
 	c.send("", serverMessage{
 		Type:          "welcome",
 		Instance:      c.server.settings.Instance,
+		Build:         c.server.settings.Build,
 		Connection:    c.id,
 		HeartbeatMS:   c.server.settings.HeartbeatInterval.Milliseconds(),
 		AuthExpiresAt: &c.authExpiresAt,

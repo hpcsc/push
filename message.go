@@ -21,6 +21,7 @@ type serverMessage struct {
 	Replayed      *int            `json:"replayed,omitempty"`
 	Code          string          `json:"code,omitempty"`
 	Instance      string          `json:"instance,omitempty"`
+	Build         string          `json:"build,omitempty"`
 	Connection    string          `json:"connection,omitempty"`
 	HeartbeatMS   int64           `json:"heartbeat_ms,omitempty"`
 	AuthExpiresAt *time.Time      `json:"auth_expires_at,omitempty"`

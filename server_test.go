@@ -22,6 +22,19 @@ import (
 )
 
 func TestServer(t *testing.T) {
+	t.Run("welcome", func(t *testing.T) {
+		t.Run("names the build of the server", func(t *testing.T) {
+			settings := testSettings()
+			settings.Build = "2026.11.29-3f2c1a"
+			s := startSocketHandler(t, settings)
+
+			conn, _, err := s.dial(t, "alice-token", nil)
+			require.NoError(t, err)
+
+			require.Equal(t, received{Type: "welcome", Build: "2026.11.29-3f2c1a"}, readMessage(t, conn))
+		})
+	})
+
 	t.Run("subscribe", func(t *testing.T) {
 		t.Run("replays the updates after the cursor and then sends live updates", func(t *testing.T) {
 			history := memoryHistory{updates: []push.Update{
@@ -573,6 +586,7 @@ type received struct {
 	Position string `json:"position"`
 	Replayed *int   `json:"replayed"`
 	Code     string `json:"code"`
+	Build    string `json:"build"`
 }
 
 type serverHarness struct {
