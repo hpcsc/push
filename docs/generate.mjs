@@ -33,7 +33,7 @@ function markdown({ ACTORS, STEPS, GROUPS, FAILURES, CLOSE_CODES }) {
   const lines = [
     '# How the Push Client and Server Handle Each Failure',
     '',
-    'The browser client `@hpcsc/push` and the Go server `github.com/hpcsc/push` interact at 12 points in the life of a connection. This page shows each point, and how each side handles 16 failures at those points.',
+    `The browser client \`@hpcsc/push\` and the Go server \`github.com/hpcsc/push\` interact at ${STEPS.length} points in the life of a connection. This page shows each point, and how each side handles ${FAILURES.length} failures at those points.`,
     '',
     'An interactive version of this page is in [`failure-map.html`](failure-map.html): a click on a failure marks its arrows in the diagram. GitHub shows that file as source text, so open it in a browser, or at <https://hpcsc.github.io/push/failure-map.html> when GitHub Pages serves the `docs` folder.',
     '',

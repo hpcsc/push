@@ -279,6 +279,7 @@ const DIAGRAM = {
     { id: 'i-recent', step: 6, from: 's-sub', to: 's-recent', both: true, points: [[731, 380], [731, 424]], label: '6 · replay', at: [738, 406], anchor: 'start' },
     { id: 'i-history', step: 6, from: 's-sub', to: 'y-history', points: [[796, 368], [886, 368]], label: '6 · History', at: [841, 361] },
     { id: 'i-publish', step: 8, from: 'y-source', to: 's-recent', points: [[886, 448], [796, 448]], label: '8 · Publish', at: [841, 441] },
+    { id: 'i-revoke', from: 'y-source', to: 's-conn', points: [[886, 460], [846, 460], [846, 500], [646, 500]], label: 'RevokeAuth', at: [746, 493] },
     { id: 'i-verify', from: 's-socket', to: 'y-verify', points: [[646, 182], [886, 182]], label: 'who is the user', at: [766, 175] },
     { id: 'i-join', from: 's-conn', to: 's-sub', points: [[646, 316], [666, 316]] },
     { id: 'i-queue', from: 's-sub', to: 's-conn', points: [[666, 360], [646, 360]] },
@@ -424,7 +425,7 @@ const STEPS = [
     wire: 'close frame  1012 server restart\nclose frame  4001 auth expired\n…',
     points: [
       'The server closes with a code that tells the client what to do next. The table at the bottom lists them.',
-      'The client waits by the code. After `4001`, it reconnects at once. After `4000`, it waits up to 1 s, and after `1012`, up to 3 s. After `4004`, it stops as signed out.',
+      'The client waits by the code. After `4001` or `4005`, it reconnects at once. After `4000`, it waits up to 1 s, and after `1012`, up to 3 s. After `4004`, it stops as signed out.',
       'After every other code, it waits with exponential backoff and full jitter, up to 30 s.',
     ],
     files: ['connection.go · close', 'browser/src/connection.ts · closed'],
@@ -629,6 +630,21 @@ const FAILURES = [
     files: ['connection.go · newConnection, watch'],
   },
   {
+    id: 'revoked', group: 'auth', short: 'Sign-out on an open socket', steps: [12, 2],
+    marks: ['i-revoke', 'a12', 'i-retry', 'a2', 'i-verify'],
+    title: 'The user signs out while a socket is open',
+    lede: 'A sign-out or a lost permission ends the auth before its expiry, but the socket stays open.',
+    timeline: [
+      ['break', 'app', 'The user signs out, or loses a permission, while the socket is open. `Access` runs only at subscribe, so the socket still gets the updates.'],
+      ['handle', 'app', 'Your source reads the event of the sign-out, and calls `RevokeAuth` with the user. Each instance reads every event, so each instance gets the call.'],
+      ['handle', 'server', 'Each instance closes every socket of the user with `4005`.'],
+      ['recover', 'browser', 'The client reconnects at once. After a sign-out, `verify` refuses the credentials with `4004`, and the client stops. After a lost permission, `Access` refuses the topic with `forbidden`.'],
+    ],
+    settings: [],
+    codes: [4005],
+    files: ['server.go · RevokeAuth', 'your source', 'browser/src/connection.ts · closed'],
+  },
+  {
     id: 'handshake-auth', group: 'auth', short: 'No headers on handshake', steps: [1, 2],
     marks: ['a1', 'a2', 'i-verify'],
     title: 'A browser cannot send a token on the handshake',
@@ -701,6 +717,7 @@ const CLOSE_CODES = [
   [4002, 'Server', 'The send queue is full', 'Reconnect with backoff, then replay or resync', 'slow-client'],
   [4003, 'Server', 'No message from the client for two heartbeats', 'Reconnect with backoff', 'half-open'],
   [4004, 'Server', 'verify refused the credentials of the handshake', 'Stop as signed out', 'handshake-auth'],
+  [4005, 'Server', 'RevokeAuth closed the sockets of the user', 'Reconnect at once, with a new token for an API', 'revoked'],
   [4900, 'Client', 'A ping got no pong by the next ping', 'Drop the socket and reconnect with backoff', 'half-open'],
 ];
 

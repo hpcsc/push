@@ -99,6 +99,7 @@ const serverClose = {
   maxAge: 4000,
   authExpired: 4001,
   unauthenticated: 4004,
+  authRevoked: 4005,
 }
 
 const closeMeanings = new Map<number, string>([
@@ -115,6 +116,7 @@ const closeMeanings = new Map<number, string>([
   [4002, 'send queue full: the client reads too slowly'],
   [4003, 'heartbeat missed'],
   [4004, 'unauthenticated: the user must sign in again'],
+  [4005, 'auth revoked'],
   [noPong, 'client: no pong'],
 ])
 
@@ -416,6 +418,7 @@ export function createConnection(options: ConnectionOptions): Connection {
       case serverClose.maxAge:
         return retryLater(Math.random() * 1000)
       case serverClose.authExpired:
+      case serverClose.authRevoked:
         return retryLater(0)
       case serverClose.unauthenticated:
         log('the server refused the credentials: no reconnect')

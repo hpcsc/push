@@ -34,6 +34,11 @@ export async function startServer(...flags: string[]) {
       if (!response.ok) throw new Error(`publish: HTTP ${response.status}`)
     },
 
+    async revokeAuth(user: string) {
+      const response = await fetch(`${url}/users/${encodeURIComponent(user)}/revoke`, { method: 'POST' })
+      if (!response.ok) throw new Error(`revoke auth: HTTP ${response.status}`)
+    },
+
     async snapshot(topic: string): Promise<Counter> {
       const response = await fetch(`${url}/topics/${encodeURIComponent(topic)}`)
       if (!response.ok) throw new Error(`snapshot: HTTP ${response.status}`)

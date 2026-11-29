@@ -50,6 +50,10 @@ func run() error {
 	mux.Handle("GET /cookie/ws", server.SocketHandler(push.Cookie("session", verify)))
 	mux.HandleFunc("GET /topics/{topic}", counters.showSnapshot)
 	mux.HandleFunc("POST /topics/{topic}/updates", counters.addUpdates)
+	mux.HandleFunc("POST /users/{user}/revoke", func(w http.ResponseWriter, r *http.Request) {
+		server.RevokeAuth(r.PathValue("user"))
+		w.WriteHeader(http.StatusNoContent)
+	})
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

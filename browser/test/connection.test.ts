@@ -215,13 +215,13 @@ describe('createConnection', () => {
       expect(server.latest().url.searchParams.get('reconnect')).toBe('1')
     })
 
-    it('gets a new token and reconnects at once after the close code 4001', async () => {
+    it.each([4001, 4005])('gets a new token and reconnects at once after the close code %i', async (code) => {
       let tokens = 0
       const { server } = startConnection({ token: async () => `token-${++tokens}` })
       await settle()
       server.latest().receive(welcome)
 
-      server.latest().closeFromServer(4001)
+      server.latest().closeFromServer(code)
       await settle()
 
       expect(server.sockets).toHaveLength(2)

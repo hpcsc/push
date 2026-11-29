@@ -1,6 +1,6 @@
 # How the Push Client and Server Handle Each Failure
 
-The browser client `@hpcsc/push` and the Go server `github.com/hpcsc/push` interact at 12 points in the life of a connection. This page shows each point, and how each side handles 16 failures at those points.
+The browser client `@hpcsc/push` and the Go server `github.com/hpcsc/push` interact at 12 points in the life of a connection. This page shows each point, and how each side handles 17 failures at those points.
 
 An interactive version of this page is in [`failure-map.html`](failure-map.html): a click on a failure marks its arrows in the diagram. GitHub shows that file as source text, so open it in a browser, or at <https://hpcsc.github.io/push/failure-map.html> when GitHub Pages serves the `docs` folder.
 
@@ -48,7 +48,7 @@ Sec-WebSocket-Protocol: push.v1, bearer.ZXlKaGJH…   (an API)
 - The handler selects the protocol `push.v1`. A browser fails a handshake that offers protocols and gets none back.
 - `reconnect=1` marks a reconnect in the metrics.
 
-Failures at this point: [Full instance](#an-instance-gets-more-sockets-than-it-can-carry), [No headers on handshake](#a-browser-cannot-send-a-token-on-the-handshake), [Cross-site socket](#a-page-on-another-site-opens-a-socket-for-the-user).
+Failures at this point: [Full instance](#an-instance-gets-more-sockets-than-it-can-carry), [Sign-out on an open socket](#the-user-signs-out-while-a-socket-is-open), [No headers on handshake](#a-browser-cannot-send-a-token-on-the-handshake), [Cross-site socket](#a-page-on-another-site-opens-a-socket-for-the-user).
 
 Code: `server.go · SocketHandler`, `cookie.go`, `bearer.go`.
 
@@ -222,10 +222,10 @@ close frame  4001 auth expired
 ```
 
 - The server closes with a code that tells the client what to do next. The table at the bottom lists them.
-- The client waits by the code. After `4001`, it reconnects at once. After `4000`, it waits up to 1 s, and after `1012`, up to 3 s. After `4004`, it stops as signed out.
+- The client waits by the code. After `4001` or `4005`, it reconnects at once. After `4000`, it waits up to 1 s, and after `1012`, up to 3 s. After `4004`, it stops as signed out.
 - After every other code, it waits with exponential backoff and full jitter, up to 30 s.
 
-Failures at this point: [Silent dead socket](#the-network-dies-without-a-close-frame), [Deploy](#a-deploy-closes-every-socket-of-an-instance), [Load stays on old instances](#the-load-stays-on-old-instances-after-a-scale-out), [Auth expires](#the-auth-expires-on-an-open-socket).
+Failures at this point: [Silent dead socket](#the-network-dies-without-a-close-frame), [Deploy](#a-deploy-closes-every-socket-of-an-instance), [Load stays on old instances](#the-load-stays-on-old-instances-after-a-scale-out), [Auth expires](#the-auth-expires-on-an-open-socket), [Sign-out on an open socket](#the-user-signs-out-while-a-socket-is-open).
 
 Code: `connection.go · close`, `browser/src/connection.ts · closed`.
 
@@ -454,6 +454,21 @@ Points: [1. Get the credentials](#1-get-the-credentials), [3. Welcome](#3-welcom
 
 Code: `connection.go · newConnection, watch`.
 
+#### The user signs out while a socket is open
+
+A sign-out or a lost permission ends the auth before its expiry, but the socket stays open.
+
+| Stage | Who | What happens |
+| --- | --- | --- |
+| Breaks | Your code | The user signs out, or loses a permission, while the socket is open. `Access` runs only at subscribe, so the socket still gets the updates. |
+| Handles | Your code | Your source reads the event of the sign-out, and calls `RevokeAuth` with the user. Each instance reads every event, so each instance gets the call. |
+| Handles | Push server | Each instance closes every socket of the user with `4005`. |
+| Recovers | Browser client | The client reconnects at once. After a sign-out, `verify` refuses the credentials with `4004`, and the client stops. After a lost permission, `Access` refuses the topic with `forbidden`. |
+
+Points: [2. Open the WebSocket](#2-open-the-websocket), [12. Close with a code](#12-close-with-a-code).
+
+Code: `server.go · RevokeAuth`, `your source`, `browser/src/connection.ts · closed`.
+
 #### A browser cannot send a token on the handshake
 
 The WebSocket API of the browser has no way to set an Authorization header.
@@ -536,4 +551,5 @@ The server closes a socket with a code that tells the client what to do next. Co
 | `4002` | Server | The send queue is full | Reconnect with backoff, then replay or resync | [Slow client](#a-client-reads-slowly) |
 | `4003` | Server | No message from the client for two heartbeats | Reconnect with backoff | [Silent dead socket](#the-network-dies-without-a-close-frame) |
 | `4004` | Server | verify refused the credentials of the handshake | Stop as signed out | [No headers on handshake](#a-browser-cannot-send-a-token-on-the-handshake) |
+| `4005` | Server | RevokeAuth closed the sockets of the user | Reconnect at once, with a new token for an API | [Sign-out on an open socket](#the-user-signs-out-while-a-socket-is-open) |
 | `4900` | Client | A ping got no pong by the next ping | Drop the socket and reconnect with backoff | [Silent dead socket](#the-network-dies-without-a-close-frame) |

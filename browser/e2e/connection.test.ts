@@ -149,6 +149,20 @@ describe('createConnection against the Go server', () => {
     expect(logs).toContain('closed with 4004 (unauthenticated: the user must sign in again): sign in first')
   })
 
+  it('reconnects when the server revokes the auth, and stops as signed out when the server refuses the token', async () => {
+    const server = await startServer()
+    let token = 'alice'
+    const { connection, statuses, logs } = open({ url: server.socketURL, token: async () => token })
+    connection.start()
+    await vi.waitFor(() => expect(statuses.at(-1)?.state).toBe('connected'))
+
+    token = 'revoked'
+    await server.revokeAuth('alice')
+
+    await vi.waitFor(() => expect(statuses.at(-1)?.state).toBe('signed-out'))
+    expect(logs).toContain('closed with 4005 (auth revoked): auth revoked')
+  })
+
   it('gets the live updates of a topic with the session cookie and no token', async () => {
     const server = await startServer()
     const { connection } = connectWithCookie(server, 'alice')
