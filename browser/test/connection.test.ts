@@ -306,6 +306,32 @@ describe('createConnection', () => {
     })
   })
 
+  describe('build', () => {
+    it('gives the build of the server to onBuildChanged when it differs from the build of the page', async () => {
+      const builds: string[] = []
+      const { server } = startConnection({ build: 'b1', onBuildChanged: (build) => builds.push(build) })
+      await settle()
+
+      server.latest().receive({ ...welcome, build: 'b2' })
+
+      expect(builds).toEqual(['b2'])
+    })
+
+    it.each([
+      ['the server runs the build of the page', 'b1', 'b1'],
+      ['the server names no build', 'b1', undefined],
+      ['the page has no build', undefined, 'b2'],
+    ])('does not call onBuildChanged when %s', async (_, pageBuild, serverBuild) => {
+      const builds: string[] = []
+      const { server } = startConnection({ build: pageBuild, onBuildChanged: (build) => builds.push(build) })
+      await settle()
+
+      server.latest().receive({ ...welcome, build: serverBuild })
+
+      expect(builds).toEqual([])
+    })
+  })
+
   describe('stop', () => {
     it('closes the socket with 1000 and does not reconnect', async () => {
       const { server, connection } = startConnection()

@@ -32,6 +32,7 @@ func main() {
 func run() error {
 	settings := push.DefaultSettings()
 	settings.Instance = "e2e"
+	flag.StringVar(&settings.Build, "build", "", "the build in the welcome message")
 	flag.DurationVar(&settings.HeartbeatInterval, "heartbeat", time.Second, "the interval of the client pings")
 	flag.DurationVar(&settings.MaxAge, "max-age", time.Hour, "the age at which the server closes a connection")
 	flag.IntVar(&settings.MaxReplayUpdates, "max-replay-updates", 50, "the largest replay")

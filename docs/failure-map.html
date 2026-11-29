@@ -325,10 +325,11 @@ const STEPS = [
   {
     id: 3, from: 'server', to: 'browser', label: 'welcome',
     title: 'Welcome',
-    wire: '{"type": "welcome", "instance": "a",\n "connection": "6JNGFZMV4S",\n "heartbeat_ms": 25000,\n "auth_expires_at": "2026-11-14T03:40:00Z"}',
+    wire: '{"type": "welcome", "instance": "a",\n "build": "2026.11.29-3f2c1a",\n "connection": "6JNGFZMV4S",\n "heartbeat_ms": 25000,\n "auth_expires_at": "2026-11-14T03:40:00Z"}',
     points: [
       'The first message of each connection. It gives the heartbeat interval and the end of the auth of this connection.',
       'On welcome, the client subscribes each of its topics. A topic with no cursor loads its snapshot first.',
+      'With `Settings.Build`, the welcome names the build of the server. The client calls `onBuildChanged` when it differs from the build of the page.',
       'After 10 s of a healthy connection, the client resets its backoff.',
     ],
     files: ['connection.go · run', 'browser/src/connection.ts · welcome'],
@@ -614,6 +615,20 @@ const FAILURES = [
     settings: [['MaxAge', '30 min', 'The age at which a socket closes, minus up to 20 %']],
     codes: [4000],
     files: ['connection.go · watch'],
+  },
+  {
+    id: 'old-build', group: 'load', short: 'Old page after a deploy', steps: [3],
+    marks: ['a3'],
+    title: 'A page of an old build stays open after a deploy',
+    lede: 'A deploy replaces the code of the server, but not the pages that are open.',
+    timeline: [
+      ['break', 'app', 'A deploy changes the code of your service, and the format of the updates can change with it. A page of the old build reconnects to an instance of the new build.'],
+      ['detect', 'browser', 'The server names its build in `welcome`. The client compares it with the `build` option of the page, and calls `onBuildChanged` when they differ.'],
+      ['recover', 'browser', 'The app asks the user to reload the page, or reloads it at the next navigation. During a rolling deploy, the build of the server can be older than the build of the page.'],
+    ],
+    settings: [['Build', 'empty', 'The build of the service, in `welcome`']],
+    codes: [],
+    files: ['connection.go · run', 'browser/src/connection.ts · welcome'],
   },
   {
     id: 'auth-expiry', group: 'auth', short: 'Auth expires', steps: [3, 12, 1],

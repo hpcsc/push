@@ -1,6 +1,6 @@
 # How the Push Client and Server Handle Each Failure
 
-The browser client `@hpcsc/push` and the Go server `github.com/hpcsc/push` interact at 12 points in the life of a connection. This page shows each point, and how each side handles 17 failures at those points.
+The browser client `@hpcsc/push` and the Go server `github.com/hpcsc/push` interact at 12 points in the life of a connection. This page shows each point, and how each side handles 18 failures at those points.
 
 An interactive version of this page is in [`failure-map.html`](failure-map.html): a click on a failure marks its arrows in the diagram. GitHub shows that file as source text, so open it in a browser, or at <https://hpcsc.github.io/push/failure-map.html> when GitHub Pages serves the `docs` folder.
 
@@ -58,6 +58,7 @@ Push server → Browser client.
 
 ```text
 {"type": "welcome", "instance": "a",
+ "build": "2026.11.29-3f2c1a",
  "connection": "6JNGFZMV4S",
  "heartbeat_ms": 25000,
  "auth_expires_at": "2026-11-14T03:40:00Z"}
@@ -65,9 +66,10 @@ Push server → Browser client.
 
 - The first message of each connection. It gives the heartbeat interval and the end of the auth of this connection.
 - On welcome, the client subscribes each of its topics. A topic with no cursor loads its snapshot first.
+- With `Settings.Build`, the welcome names the build of the server. The client calls `onBuildChanged` when it differs from the build of the page.
 - After 10 s of a healthy connection, the client resets its backoff.
 
-Failures at this point: [Auth expires](#the-auth-expires-on-an-open-socket).
+Failures at this point: [Old page after a deploy](#a-page-of-an-old-build-stays-open-after-a-deploy), [Auth expires](#the-auth-expires-on-an-open-socket).
 
 Code: `connection.go · run`, `browser/src/connection.ts · welcome`.
 
@@ -433,6 +435,24 @@ Points: [12. Close with a code](#12-close-with-a-code).
 | `MaxAge` | 30 min | The age at which a socket closes, minus up to 20 % |
 
 Code: `connection.go · watch`.
+
+#### A page of an old build stays open after a deploy
+
+A deploy replaces the code of the server, but not the pages that are open.
+
+| Stage | Who | What happens |
+| --- | --- | --- |
+| Breaks | Your code | A deploy changes the code of your service, and the format of the updates can change with it. A page of the old build reconnects to an instance of the new build. |
+| Detects | Browser client | The server names its build in `welcome`. The client compares it with the `build` option of the page, and calls `onBuildChanged` when they differ. |
+| Recovers | Browser client | The app asks the user to reload the page, or reloads it at the next navigation. During a rolling deploy, the build of the server can be older than the build of the page. |
+
+Points: [3. Welcome](#3-welcome).
+
+| Setting | Default | Rule |
+| --- | --- | --- |
+| `Build` | empty | The build of the service, in `welcome` |
+
+Code: `connection.go · run`, `browser/src/connection.ts · welcome`.
 
 ### Auth and abuse
 

@@ -55,6 +55,12 @@ export interface ConnectionOptions {
    */
   token?: () => Promise<string | null>
   createSocket?: (url: string, protocols: string[]) => Socket
+  build?: string
+  /**
+   * Gets the build of the server when it differs from the build of the page. During a rolling deploy, the build of the
+   * server can be older than the build of the page, so a reload at once can load an old page.
+   */
+  onBuildChanged?: (build: string) => void
   onStatus?: (status: Status) => void
   onLog?: (text: string) => void
 }
@@ -85,6 +91,7 @@ interface ServerMessage {
   replayed?: number
   code?: string
   instance?: string
+  build?: string
   connection?: string
   heartbeat_ms?: number
   auth_expires_at?: string
@@ -128,6 +135,7 @@ const loadRetryDelay = 2000
 export function createConnection(options: ConnectionOptions): Connection {
   const createSocket = options.createSocket ?? ((url: string, protocols: string[]): Socket => new WebSocket(url, protocols))
   const onStatus = options.onStatus ?? (() => {})
+  const onBuildChanged = options.onBuildChanged ?? (() => {})
   const log = options.onLog ?? (() => {})
 
   const topics = new Map<string, Subscription>()
@@ -280,6 +288,10 @@ export function createConnection(options: ConnectionOptions): Connection {
     details.authExpiresAt = message.auth_expires_at ?? null
     setState('connected')
     log(`connected to instance ${message.instance} as connection ${message.connection}`)
+    if (options.build !== undefined && message.build !== undefined && message.build !== options.build) {
+      log(`the server runs the build ${message.build}, and the page has the build ${options.build}`)
+      onBuildChanged(message.build)
+    }
 
     startHeartbeat()
     clearTimeout(healthyTimer)

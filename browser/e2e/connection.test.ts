@@ -21,7 +21,7 @@ function connectWithCookie(server: Server, session?: string) {
   })
 }
 
-function open(options: Pick<ConnectionOptions, 'url' | 'token' | 'createSocket'>) {
+function open(options: Pick<ConnectionOptions, 'url' | 'token' | 'createSocket' | 'build' | 'onBuildChanged'>) {
   const statuses: Status[] = []
   const logs: string[] = []
   const connection = createConnection({
@@ -161,6 +161,21 @@ describe('createConnection against the Go server', () => {
 
     await vi.waitFor(() => expect(statuses.at(-1)?.state).toBe('signed-out'))
     expect(logs).toContain('closed with 4005 (auth revoked): auth revoked')
+  })
+
+  it('gives the build of the server to the page when it differs from the build of the page', async () => {
+    const server = await startServer('-build', 'b2')
+    const builds: string[] = []
+    const { connection } = open({
+      url: server.socketURL,
+      token: async () => 'alice',
+      build: 'b1',
+      onBuildChanged: (build) => builds.push(build),
+    })
+
+    connection.start()
+
+    await vi.waitFor(() => expect(builds).toEqual(['b2']))
   })
 
   it('gets the live updates of a topic with the session cookie and no token', async () => {

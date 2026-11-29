@@ -7,6 +7,7 @@ The browser client for the push protocol of the Go module [`github.com/hpcsc/pus
 - It reconnects with exponential backoff and full jitter, and uses the delay of each close code.
 - It reconnects at once when the browser goes online, and when the tab becomes visible.
 - It loads the snapshot of each topic and keeps a cursor. It ignores an update at or before the cursor, and loads a new snapshot on `resync`.
+- It tells the app when the server runs a build other than the build of the page.
 
 ## Use
 
@@ -16,6 +17,8 @@ import { createConnection } from '@hpcsc/push'
 const connection = createConnection({
   url: '/api/ws',
   token: () => auth.accessToken(),
+  build: BUILD,
+  onBuildChanged: () => askToReload(),
   onStatus: (status) => showStatus(status),
 })
 
@@ -60,6 +63,8 @@ function Account({ id }: { id: string }) {
 | `url` | The WebSocket endpoint. A relative URL resolves against the page |
 | `token` | Returns the bearer token of the user, or `null` when the user is signed out. A thrown error makes the connection try again later. Leave it out when the session cookie authenticates the socket |
 | `createSocket` | Creates the socket from the URL and the protocols. The default is `new WebSocket(url, protocols)`. Tests and demos can give a fake socket, or a socket that simulates a bad network |
+| `build` | The build of the page, for example the commit of the deploy. Give the same value as `Settings.Build` on the server |
+| `onBuildChanged` | Gets the build of the server when the `welcome` of a connection has a build other than `build`. Ask the user to reload the page, or reload at the next navigation. During a rolling deploy, the server can run an older build than the page, so a reload at once can load an old page |
 | `onStatus` | Gets the `Status` of the connection at each change |
 | `onLog` | Gets a line of text for each step, for a debug log |
 
